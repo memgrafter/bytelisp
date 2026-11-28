@@ -70,7 +70,7 @@ A byte (0 to 255), `_`, or a pair of two values. Only `_` is false; every byte, 
 `'` followed by an argument-free symbol gives that symbol's byte value. `'` followed by a symbol with arguments gives the list (byte value, quoted argument, ...), built from pairs and ended by `_`. `!` evaluates such data: a byte that is not an argument-free symbol, or a list whose first part is not a symbol with arguments in the active version, evaluates to `_`. A quoted expression is a function of one parameter, `$`; recursion passes the function to itself inside `$`. Numbers come from quoting: `'0` is 48, `A'+__` is 43.
 
 ### Limits
-Three limits can end a run; none is an error: an output limit (bytes emitted), a step budget, and an optional pair-allocation budget (`max_pairs`, counting pairs built by `.`, `U`, and `N`). One step is one expression evaluated, one statement or `@`/`N` loop position visited, or one node visited while emitting (a value can hold no bytes at all and still be large, e.g. `.__:.xx`).
+Three limits end an execution; none is an error: an output limit (bytes emitted), a step budget, and an optional pair-allocation limit (`max_pairs`, counting pairs built by `.`, `U`, and `N`). One step is one expression evaluated, one statement or `@`/`N` loop position visited, or one node visited while emitting (a value can hold no bytes at all and still be large, e.g. `.__:.xx`).
 
 ### Examples (one random input sequence, `random.Random(1)`)
 | Program | Version | Output | What it does |
@@ -87,7 +87,7 @@ Three limits can end a run; none is an error: an output limit (bytes emitted), a
 | `^^^0^^0Xxy` | v3 | 3 2 1 | `3`, `2`, then their bitwise XOR (`3 ^ 2 = 1`) |
 
 ### Reference interpreter (Python)
-The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports `version="v1"`, `"v2"`, and `"v3"` (default `"v3"`), Python's `random.Random(seed)` by default, and an optional `SplitMix64(seed)` byte stream.
+The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports `version="v1"`, `"v2"`, and `"v3"` (default `"v3"`), using Python's `random.Random(seed)` by default.
 
 From the command line:
 ```bash
@@ -97,10 +97,9 @@ python bytelisp.py --v1 '^^^_:?=x0_vx'
 ```
 
 ### Fast batch interpreter (Numba)
-`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting `version="v1"`, `"v2"`, and `"v3"`. It uses `SplitMix64` for `,` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1 on output bytes, emitted length, step count, max `!` eval depth, stop reason (`halt`, `output`, `steps`, `memory`), and pair allocations:
+`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting `version="v1"`, `"v2"`, and `"v3"`. It draws random bytes for `,` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
 
 ```python
-import numpy as np
 from bytelisp_numba import run_batch
 
 res = run_batch([",,+xy", "@0?<$^^^^0.^$$_", "^^^0^^0Xxy"], seeds=[1, 1, 1], T=16, version="v3")
@@ -289,8 +288,8 @@ Then:
 | `run(under(",,+xy"), steps=10**7, version="v1")` | `[68, 32, 100]` (`under(",,+xy")` is 838 bytes) |
 
 Notes:
-- `seed` fixes the random input, `limit` is the output limit in bytes, `steps` the step budget, `max_pairs` an optional pair-allocation budget. A run that reaches a limit returns what it has emitted.
-- The results above are for Python's `random.Random(seed)`; passing `rng=SplitMix64(seed)` selects the splitmix64 byte stream.
+- `seed` fixes the random input, `limit` is the output limit in bytes, `steps` the step budget, `max_pairs` an optional pair-allocation limit. An execution that reaches a limit returns what it has emitted.
+- The results above are for Python's `random.Random(seed)`; another source of random bytes gives other inputs and the same relations between them.
 - Keep `steps` finite in a session that cannot be interrupted. Because emitting costs steps, every call ends.
 - Programs run through `under(...)` recurse deeply in Python; for long ones raise the recursion limit and run in a thread with a large stack (`threading.stack_size`).
 - From the command line: `python bytelisp.py ',,+xy'` prints the row for seed 1 with an output limit of 16 (`--v1`, `--v2`, `--v3` select the version).

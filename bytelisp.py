@@ -21,9 +21,6 @@ VERSIONS = {
 END = "F"
 NIL = None                      # false / empty; a pair is a 2-tuple; a byte is an int
 
-HALT, OUTPUT, STEPS, MEMORY = 0, 1, 2, 3
-STOP_NAMES = ("halt", "output", "steps", "memory")
-
 
 def version_spec(version="v3"):
     """Return (body_alphabet, alphabet_with_F, arity_dict) for version 'v1', 'v2', or 'v3'."""
@@ -32,29 +29,6 @@ def version_spec(version="v3"):
     syms = VERSIONS[version]
     body = "".join(syms)
     return body, body + END, {c: ARITY[c] for c in syms}
-
-
-def splitmix64(state):
-    """(new_state, output) of splitmix64."""
-    m = (1 << 64) - 1
-    state = (state + 0x9E3779B97F4A7C15) & m
-    z = state
-    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & m
-    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & m
-    return state, z ^ (z >> 31)
-
-
-class SplitMix64:
-    """Deterministic byte stream (top 8 bits of splitmix64); matches the Numba batch interpreter."""
-
-    def __init__(self, seed=0):
-        self.state = int(seed) & ((1 << 64) - 1)
-
-    def randrange(self, n):
-        if n != 256:
-            raise ValueError("bytelisp draws bytes only")
-        self.state, z = splitmix64(self.state)
-        return z >> 56
 
 
 class Limit(Exception):
@@ -105,24 +79,15 @@ class Machine:
         _, _, self._arity = version_spec(version)
         self.h = [NIL] * 256                # x=h[0], y=h[1], z=h[2], H(k)=h[k]
         self.row = []
-        self.used = 0
         self.pairs = 0
-        self.depth = self.max_depth = 0
-        self.stop = HALT
 
     def tick(self):
         self.steps -= 1
-        if len(self.row) >= self.limit:
-            self.stop = OUTPUT
+        if self.steps < 0 or len(self.row) >= self.limit:
             raise Limit
-        if self.steps < 0:
-            self.stop = STEPS
-            raise Limit
-        self.used += 1
 
     def _alloc_pair(self, p, q):
         if self.max_pairs is not None and self.pairs >= self.max_pairs:
-            self.stop = MEMORY
             raise Limit
         self.pairs += 1
         return (p, q)
@@ -161,7 +126,6 @@ class Machine:
             for _ in range(cnt):
                 v = self.ev(expr, a)
                 if self.max_pairs is not None and self.pairs >= self.max_pairs:
-                    self.stop = MEMORY
                     raise Limit
                 self.pairs += 1
                 vals.append(v)
@@ -179,13 +143,7 @@ class Machine:
             return self.h[n]
         q = self.ev(self.arg(args, 1), a)
         if c == ".": return self._alloc_pair(p, q)
-        if c == "!":
-            self.depth += 1
-            self.max_depth = max(self.max_depth, self.depth)
-            try:
-                return self.ev(p, q)
-            finally:
-                self.depth -= 1
+        if c == "!": return self.ev(p, q)
         if c == "=":
             return 1 if not isinstance(p, tuple) and not isinstance(q, tuple) and p == q else NIL
         if c == "N":

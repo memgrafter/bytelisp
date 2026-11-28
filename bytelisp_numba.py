@@ -14,16 +14,98 @@ from numba import njit, prange
 from bytelisp import (
     ARITY,
     END,
-    HALT,
-    MEMORY,
-    OUTPUT,
-    STEPS,
-    STOP_NAMES,
+    NIL,
     VERSIONS,
+    Limit,
     Machine,
-    SplitMix64,
-    version_spec,
 )
+
+HALT, OUTPUT, STEPS, MEMORY = 0, 1, 2, 3
+STOP_NAMES = ("halt", "output", "steps", "memory")
+
+
+def splitmix64(state: int) -> tuple[int, int]:
+    """(new_state, output) of splitmix64."""
+    m = (1 << 64) - 1
+    state = (state + 0x9E3779B97F4A7C15) & m
+    z = state
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & m
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & m
+    return state, z ^ (z >> 31)
+
+
+class SplitMix64:
+    """Deterministic byte stream (top 8 bits of splitmix64) matching the Numba kernel."""
+
+    def __init__(self, seed: int = 0):
+        self.state = int(seed) & ((1 << 64) - 1)
+
+    def randrange(self, n: int) -> int:
+        if n != 256:
+            raise ValueError("bytelisp draws bytes only")
+        self.state, z = splitmix64(self.state)
+        return z >> 56
+
+
+class _InstrumentedMachine(Machine):
+    """Reference Machine subclass tracking steps, stop reason, and eval depth for parity checks."""
+
+    def __init__(self, seed=0, limit=4095, steps=10 ** 6, max_pairs=None, rng=None, version="v3"):
+        super().__init__(seed=seed, limit=limit, steps=steps, max_pairs=max_pairs, rng=rng, version=version)
+        self.used = 0
+        self.depth = self.max_depth = 0
+        self.stop = HALT
+
+    def tick(self):
+        self.steps -= 1
+        if len(self.row) >= self.limit:
+            self.stop = OUTPUT
+            raise Limit
+        if self.steps < 0:
+            self.stop = STEPS
+            raise Limit
+        self.used += 1
+
+    def _alloc_pair(self, p, q):
+        if self.max_pairs is not None and self.pairs >= self.max_pairs:
+            self.stop = MEMORY
+            raise Limit
+        self.pairs += 1
+        return (p, q)
+
+    def ev(self, t, a):
+        if isinstance(t, tuple) and isinstance(t[0], int) and chr(t[0]) == "U" and self._arity.get("U", 0):
+            self.tick()
+            args = t[1]
+            cnt_v = self.ev(self.arg(args, 0), a)
+            cnt = cnt_v if isinstance(cnt_v, int) else 0
+            if cnt == 0:
+                return NIL
+            expr = self.arg(args, 1)
+            vals = []
+            for _ in range(cnt):
+                v = self.ev(expr, a)
+                if self.max_pairs is not None and self.pairs >= self.max_pairs:
+                    self.stop = MEMORY
+                    raise Limit
+                self.pairs += 1
+                vals.append(v)
+            res = NIL
+            for v in reversed(vals):
+                res = (v, res)
+            return res
+        if isinstance(t, tuple) and isinstance(t[0], int) and chr(t[0]) == "!" and self._arity.get("!", 0):
+            self.tick()
+            args = t[1]
+            p = self.ev(self.arg(args, 0), a)
+            q = self.ev(self.arg(args, 1), a)
+            self.depth += 1
+            self.max_depth = max(self.max_depth, self.depth)
+            try:
+                return self.ev(p, q)
+            finally:
+                self.depth -= 1
+        return super().ev(t, a)
 
 
 def program_body(program: str | bytes) -> str:
@@ -476,28 +558,14 @@ def run_reference(program: str | bytes, T: int = 4095, max_steps: int = 1 << 20,
     """Run one program through ``bytelisp.Machine`` with ``SplitMix64(seed)``; matches ``run_batch`` 1:1."""
     if sys.getrecursionlimit() < 4 * max_steps + 1000:
         sys.setrecursionlimit(4 * max_steps + 1000)
-    m = Machine(seed=seed, limit=T, steps=max_steps, max_pairs=max_pairs, rng=SplitMix64(seed), version=version)
+    m = _InstrumentedMachine(seed=seed, limit=T, steps=max_steps, max_pairs=max_pairs,
+                             rng=SplitMix64(seed), version=version)
     row = m.run(program_body(program))
     return {"out": row + [0] * (T - len(row)), "n_out": len(row), "steps": m.used, "max_depth": m.max_depth,
             "stop": m.stop, "pairs": m.pairs}
 
 
-def sample_g0(n: int, max_len: int, rng: np.random.Generator, version: str = "v3") -> list[str]:
-    """Sample ``n`` programs from the uniform prior g0 (uniform over alphabet + ``F``, forced ``F`` at ``max_len``)."""
-    _, alpha, _ = version_spec(version)
-    out = []
-    for _ in range(n):
-        s = []
-        while len(s) < max_len - 1:
-            c = alpha[int(rng.integers(len(alpha)))]
-            if c == END:
-                break
-            s.append(c)
-        out.append("".join(s))
-    return out
-
-
 __all__ = [
-    "HALT", "OUTPUT", "STEPS", "MEMORY", "STOP_NAMES",
-    "program_body", "encode_programs", "run_batch", "run_reference", "sample_g0",
+    "HALT", "OUTPUT", "STEPS", "MEMORY", "STOP_NAMES", "SplitMix64", "splitmix64",
+    "program_body", "encode_programs", "run_batch", "run_reference",
 ]
