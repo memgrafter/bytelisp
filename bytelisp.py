@@ -11,19 +11,23 @@ ARITY_V2_EXT = {
 ARITY_V3_EXT = {
     "X": 2, "%": 2, ">": 2,
 }
-ARITY = {**ARITY_V1, **ARITY_V2_EXT, **ARITY_V3_EXT}
+ARITY_V4_EXT = {
+    "W": 2, "R": 1, "C": 2, "B": 2,
+}
+ARITY = {**ARITY_V1, **ARITY_V2_EXT, **ARITY_V3_EXT, **ARITY_V4_EXT}
 
 VERSIONS = {
     "v1": tuple(ARITY_V1),
     "v2": tuple(ARITY_V1) + tuple(ARITY_V2_EXT),
-    "v3": tuple(ARITY),
+    "v3": tuple(ARITY_V1) + tuple(ARITY_V2_EXT) + tuple(ARITY_V3_EXT),
+    "v4": tuple(ARITY),
 }
 END = "F"
 NIL = None                      # false / empty; a pair is a 2-tuple; a byte is an int
 
 
-def version_spec(version="v3"):
-    """Return (body_alphabet, alphabet_with_F, arity_dict) for version 'v1', 'v2', or 'v3'."""
+def version_spec(version="v4"):
+    """Return (body_alphabet, alphabet_with_F, arity_dict) for version 'v1', 'v2', 'v3', or 'v4'."""
     if version not in VERSIONS:
         raise ValueError(f"unknown version {version!r}: choose from {tuple(VERSIONS)}")
     syms = VERSIONS[version]
@@ -35,7 +39,7 @@ class Limit(Exception):
     pass
 
 
-def parse(src, version="v3"):
+def parse(src, version="v4"):
     """Program text -> list of statements. An argument-free symbol is its byte; a symbol with
     arguments is the list (byte, argument, ...) built from pairs. Missing arguments are `_`."""
     _, _, arity = version_spec(version)
@@ -72,12 +76,13 @@ def parse(src, version="v3"):
 
 
 class Machine:
-    def __init__(self, seed=0, limit=4095, steps=10 ** 6, max_pairs=None, rng=None, version="v3"):
+    def __init__(self, seed=0, limit=4095, steps=10 ** 6, max_pairs=None, rng=None, version="v4"):
         self.rng = random.Random(seed) if rng is None else rng
         self.limit, self.steps, self.max_pairs = limit, steps, max_pairs
         self.version = version
         _, _, self._arity = version_spec(version)
         self.h = [NIL] * 256                # x=h[0], y=h[1], z=h[2], H(k)=h[k]
+        self.t = [NIL] * 16                 # 16-slot motif / rule table (v4: W, R)
         self.row = []
         self.pairs = 0
 
@@ -116,6 +121,8 @@ class Machine:
             return self.arg(args, 0)
         if c == "?":
             return self.ev(self.arg(args, 1 if self.ev(self.arg(args, 0), a) is not NIL else 2), a)
+        if c == "C":
+            return self.ev(self.arg(args, 0 if (self.rng.randrange(256) & 1) == 0 else 1), a)
         if c == "U":
             cnt_v = self.ev(self.arg(args, 0), a)
             cnt = cnt_v if isinstance(cnt_v, int) else 0
@@ -134,18 +141,34 @@ class Machine:
                 res = (v, res)
             return res
         p = self.ev(self.arg(args, 0), a)
-        if c in "^vADH":
+        if c in "^vADHR":
             n = p if isinstance(p, int) else 0
             if c == "^": return (n + 1) % 256
             if c == "v": return (n - 1) % 256
             if c == "A": return p[0] if isinstance(p, tuple) else NIL
             if c == "D": return p[1] if isinstance(p, tuple) else NIL
+            if c == "R": return self.t[n & 15]
             return self.h[n]
         q = self.ev(self.arg(args, 1), a)
         if c == ".": return self._alloc_pair(p, q)
         if c == "!": return self.ev(p, q)
         if c == "=":
             return 1 if not isinstance(p, tuple) and not isinstance(q, tuple) and p == q else NIL
+        if c == "W":
+            self.t[(p & 15) if isinstance(p, int) else 0] = q
+            return q
+        if c == "B":
+            L = len(self.row)
+            cnt = q if isinstance(q, int) else 0
+            if L == 0 or cnt == 0:
+                return NIL
+            start = max(0, L - (p if isinstance(p, int) else 0) - 1)
+            end = min(L, start + cnt)
+            res = NIL
+            for j in range(end - 1, start - 1, -1):
+                self.tick()
+                res = self._alloc_pair(self.row[j], res)
+            return res
         if c == "N":
             cnt = p if isinstance(p, int) else 0
             res = NIL
@@ -215,8 +238,8 @@ class Machine:
 if __name__ == "__main__":
     import sys
     sys.setrecursionlimit(100000)
-    version = "v3"
+    version = "v4"
     args = sys.argv[1:]
-    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3"):
+    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3", "--v4"):
         version, args = args[0][2:], args[1:]
     print(Machine(seed=1, limit=16, version=version).run(args[0]))

@@ -6,8 +6,9 @@ bytelisp is a prefix-notation, bracket-free, name-free Lisp over bytes. Programs
 - **v1** (19 symbols + `F`): minimal homoiconic core.
 - **v2** (25 symbols + `F`): v1 + 6 primitives (`<`, `*`, `U`, `H`, `N`, `@`) matching the capabilities of Brainf\*ck + 10 macros† (ordering, scaling, variable-length block buffers, deep indexed history, value repetition, and private non-emitted state).
 - **v3** (28 symbols + `F`): v2 + 3 bitwise and modular primitives (`X`, `%`, `>`) beyond Brainf\*ck + 10 macros†.
+- **v4** (32 symbols + `F`): v3 + 4 motif-table, grammar, and history slice-copy primitives (`W`, `R`, `C`, `B`) for compact dictionaries, recursive PCFG/L-system expansion, and LZ77-style back-references.
 
-Every v1 program is a valid v2 program, and every v2 program is a valid v3 program, with identical semantics.
+Every v1 program is a valid v2 program, every v2 program is a valid v3 program, and every v3 program is a valid v4 program, with identical semantics.
 
 ### Symbols
 
@@ -51,6 +52,14 @@ Every v1 program is a valid v2 program, and every v2 program is a valid v3 progr
 | `%` | 37 | 2 | unsigned modulo (`m % n`, or `0` when `n = 0`) |
 | `>` | 62 | 2 | logical right shift (`m >> n`, or `0` when `n >= 8`) |
 
+#### v4 extensions (+4 symbols: motif table, stochastic grammar, and slice copy)
+| Byte | Value | Arguments | Meaning |
+|---|---|---|---|
+| `W` | 87 | 2 | table write: store second argument in slot `p & 15` of a 16-slot table (initialized to `_`, non-byte index → `0`), and return it |
+| `R` | 82 | 1 | table read: return value stored in slot `p & 15` (`_` if unwritten; `R,` draws uniformly over all 16 slots) |
+| `C` | 67 | 2 | stochastic choice: draw a random byte; if its low bit is `0` evaluate first argument, otherwise second (lazy, like `?`) |
+| `B` | 66 | 2 | history slice copy: copy `row[start:end]` from previously emitted bytes, with `start = max(0, L - p - 1)` and `end = min(L, start + q)` (`_` if `L = 0` or `q = 0`); returns a cons-list of bytes (1 step and 1 pair per copied byte) |
+
 `F` (70) ends a program text; what follows it is ignored.
 
 ### Syntax
@@ -85,24 +94,29 @@ Three limits end an execution; none is an error: an output limit (bytes emitted)
 | `U^^^^0,:x` | v2 | 68 32 130 60 68 32 130 60 ... | draws a 4-byte random block and repeats it forever |
 | `@0?<$^^^^0.^$$_` | v2 | 0 1 2 3 | private-state counter `0..3` via `@`, then halts |
 | `^^^0^^0Xxy` | v3 | 3 2 1 | `3`, `2`, then their bitwise XOR (`3 ^ 2 = 1`) |
+| `@0?<$^^^^0.^$W$U^^^0,_:R%,^^^^0` | v4 | 68 32 130 60 253 230 ... | fills slots `0..3` with 4 random 3-byte words, then emits random words from the table |
+| `A._W^0U^^0,A._W^^0U^^0,A._W0'CR^0CR^^0.!R0_!R0_:!R0_` | v4 | 130 60 130 60 ... 68 32 ... | recursive PCFG `S -> w1 \| w2 \| S S` over 2-byte motifs |
+| `A._W0'?=$0'0.!R0v$!R^0v$A._W^0'?=$0^'0!R0v$!R0^^^^^0` | v4 | 48 49 48 48 49 48 49 48 48 49 48 48 49 | Fibonacci-word L-system (`A->AB, B->A`, depth 5) |
+| `U*^^0^^^^0,:CB,^^^^0,` | v4 | 68 32 130 60 ... 68 32 130 60 ... | LZ77 local phrase cache: 50% copy 4B slice from output history, 50% fresh byte |
 
 ### Reference interpreter (Python)
-The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports `version="v1"`, `"v2"`, and `"v3"` (default `"v3"`), using Python's `random.Random(seed)` by default.
+The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports `version="v1"`, `"v2"`, `"v3"`, and `"v4"` (default `"v4"`), using Python's `random.Random(seed)` by default.
 
 From the command line:
 ```bash
 python bytelisp.py ',,+xy'
 python bytelisp.py --v2 'U^^^^0,:x'
 python bytelisp.py --v1 '^^^_:?=x0_vx'
+python bytelisp.py --v4 'U*^^0^^^^0,:CB,^^^^0,'
 ```
 
 ### Fast batch interpreter (Numba)
-`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting `version="v1"`, `"v2"`, and `"v3"`. It draws random bytes for `,` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
+`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting `version="v1"`, `"v2"`, `"v3"`, and `"v4"`. It draws random bytes for `,` and `C` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
 
 ```python
 from bytelisp_numba import run_batch
 
-res = run_batch([",,+xy", "@0?<$^^^^0.^$$_", "^^^0^^0Xxy"], seeds=[1, 1, 1], T=16, version="v3")
+res = run_batch([",,+xy", "@0?<$^^^^0.^$W$U^^^0,_:R%,^^^^0", "U*^^0^^^^0,:CB,^^^^0,"], seeds=[1, 1, 1], T=16, version="v4")
 ```
 
 ### The language written in itself (v1)
