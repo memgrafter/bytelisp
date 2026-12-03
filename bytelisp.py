@@ -21,13 +21,19 @@ VERSIONS = {
     "v2": tuple(ARITY_V1) + tuple(ARITY_V2_EXT),
     "v3": tuple(ARITY_V1) + tuple(ARITY_V2_EXT) + tuple(ARITY_V3_EXT),
     "v4": tuple(ARITY),
+    "v4.1": tuple(ARITY),
 }
 END = "F"
 NIL = None                      # false / empty; a pair is a 2-tuple; a byte is an int
 
 
+def table_size(version="v4"):
+    """Motif/symbol table width: 256 slots for v4.1 (persistent per-round REPL), 16 for v4 and earlier."""
+    return 256 if version == "v4.1" else 16
+
+
 def version_spec(version="v4"):
-    """Return (body_alphabet, alphabet_with_F, arity_dict) for version 'v1', 'v2', 'v3', or 'v4'."""
+    """Return (body_alphabet, alphabet_with_F, arity_dict) for version 'v1', 'v2', 'v3', 'v4', or 'v4.1'."""
     if version not in VERSIONS:
         raise ValueError(f"unknown version {version!r}: choose from {tuple(VERSIONS)}")
     syms = VERSIONS[version]
@@ -39,10 +45,11 @@ class Limit(Exception):
     pass
 
 
-def parse(src, version="v4"):
+def parse(src, version="v4", arity=None):
     """Program text -> list of statements. An argument-free symbol is its byte; a symbol with
     arguments is the list (byte, argument, ...) built from pairs. Missing arguments are `_`."""
-    _, _, arity = version_spec(version)
+    if arity is None:
+        _, _, arity = version_spec(version)
     src = src.split(END)[0]
     n, under = len(src), ord("_")
     out, i = [], 0
@@ -76,13 +83,19 @@ def parse(src, version="v4"):
 
 
 class Machine:
-    def __init__(self, seed=0, limit=4095, steps=10 ** 6, max_pairs=None, rng=None, version="v4"):
+    def __init__(self, seed=0, limit=4095, steps=10 ** 6, max_pairs=None, rng=None, version="v4",
+                 init_table=None, arity=None):
         self.rng = random.Random(seed) if rng is None else rng
         self.limit, self.steps, self.max_pairs = limit, steps, max_pairs
         self.version = version
-        _, _, self._arity = version_spec(version)
+        self._arity = version_spec(version)[2] if arity is None else dict(arity)
+        self._tsize = table_size(version)
+        self._tmask = self._tsize - 1
         self.h = [NIL] * 256                # x=h[0], y=h[1], z=h[2], H(k)=h[k]
-        self.t = [NIL] * 16                 # 16-slot motif / rule table (v4: W, R)
+        if init_table is not None:
+            self.t = list(init_table[:self._tsize]) + [NIL] * max(0, self._tsize - len(init_table))
+        else:
+            self.t = [NIL] * self._tsize    # 16-slot (v4) or 256-slot (v4.1) motif / rule table
         self.row = []
         self.pairs = 0
 
@@ -147,7 +160,7 @@ class Machine:
             if c == "v": return (n - 1) % 256
             if c == "A": return p[0] if isinstance(p, tuple) else NIL
             if c == "D": return p[1] if isinstance(p, tuple) else NIL
-            if c == "R": return self.t[n & 15]
+            if c == "R": return self.t[n & self._tmask]
             return self.h[n]
         q = self.ev(self.arg(args, 1), a)
         if c == ".": return self._alloc_pair(p, q)
@@ -155,7 +168,7 @@ class Machine:
         if c == "=":
             return 1 if not isinstance(p, tuple) and not isinstance(q, tuple) and p == q else NIL
         if c == "W":
-            self.t[(p & 15) if isinstance(p, int) else 0] = q
+            self.t[(p & self._tmask) if isinstance(p, int) else 0] = q
             return q
         if c == "B":
             L = len(self.row)
@@ -195,7 +208,7 @@ class Machine:
                 stack += [x[1], x[0]]
 
     def run(self, src):
-        prog, i, start, last = parse(src, version=self.version), 0, None, NIL
+        prog, i, start, last = parse(src, version=self.version, arity=self._arity), 0, None, NIL
         try:
             while True:
                 self.tick()
@@ -240,6 +253,6 @@ if __name__ == "__main__":
     sys.setrecursionlimit(100000)
     version = "v4"
     args = sys.argv[1:]
-    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3", "--v4"):
+    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3", "--v4", "--v4.1"):
         version, args = args[0][2:], args[1:]
     print(Machine(seed=1, limit=16, version=version).run(args[0]))
