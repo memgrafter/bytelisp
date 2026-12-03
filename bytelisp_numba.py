@@ -431,7 +431,7 @@ def encode_programs(programs: list[str | bytes], version: str = "v4",
     return arr, lens
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _splitmix(state):
     state = state + np.uint64(0x9E3779B97F4A7C15)
     z = state
@@ -440,7 +440,7 @@ def _splitmix(state):
     return state, z ^ (z >> np.uint64(31))
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _grow1(a, need):
     n = a.shape[0]
     while n < need:
@@ -450,7 +450,7 @@ def _grow1(a, need):
     return b
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _grow2(a, need):
     n = a.shape[0]
     while n < need:
@@ -460,14 +460,14 @@ def _grow2(a, need):
     return b
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _arg(car, cdr, args, i):
     for _ in range(i):
         args = cdr[args - 256] if args >= 256 else -1
     return car[args - 256] if args >= 256 else -1
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _run_one(body, blen, arity, T, max_steps, max_pairs, seed, out_row):
     # Parse (Polish notation, right to left; missing trailing arguments become `_`)
     pend = 0
@@ -853,7 +853,7 @@ def _run_one(body, blen, arity, T, max_steps, max_pairs, seed, out_row):
     return nout, used, maxdepth, stop, npair - npair_static
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                  init_tbl, init_car, init_cdr,
                  read_mask, write_mask, call_mask, self_rec_mask, ast_emit_mask, compiled_slot_mask):
@@ -1566,13 +1566,31 @@ def _execute_round_2phase(programs: list[str | bytes], eval_seeds: np.ndarray, *
                 stop[j, k_i] = r2["stop"]
                 pairs[j, k_i] = r2["pairs"]
         else:
-            b_bodies = np.repeat(bodies[j : j + 1], K, axis=0)
-            b_lens = np.repeat(lens[j : j + 1], K, axis=0)
-            b_ae = np.zeros(K, dtype=np.int64)
-            b_sd = np.zeros(K, dtype=np.int64)
-            _run_batch_v41(b_bodies, b_lens, arity_tab, int(T), int(max_steps), int(max_pairs),
-                           seeds_arr[j], image.slots, image.car, image.cdr,
-                           out[j], n_out[j], steps[j], depth[j], stop[j], pairs[j], b_ae, b_sd)
+            if K == 1:
+                e_rm = np.zeros(tsize, dtype=np.bool_)
+                e_wm = np.zeros(tsize, dtype=np.bool_)
+                e_cm = np.zeros(tsize, dtype=np.bool_)
+                e_sr = np.zeros(tsize, dtype=np.bool_)
+                e_ae = np.zeros(tsize, dtype=np.bool_)
+                e_cs = np.zeros(tsize, dtype=np.bool_)
+                a_, b_, c_, d_, e_, _aec, _msd, _t, _ca, _cd = _run_one_v41(
+                    bodies[j], lens[j], arity_tab, int(T), int(max_steps), int(max_pairs),
+                    seeds_arr[j, 0], out[j, 0], image.slots, image.car, image.cdr,
+                    e_rm, e_wm, e_cm, e_sr, e_ae, e_cs,
+                )
+                n_out[j, 0] = a_
+                steps[j, 0] = b_
+                depth[j, 0] = c_
+                stop[j, 0] = d_
+                pairs[j, 0] = e_
+            else:
+                b_bodies = np.repeat(bodies[j : j + 1], K, axis=0)
+                b_lens = np.repeat(lens[j : j + 1], K, axis=0)
+                b_ae = np.zeros(K, dtype=np.int64)
+                b_sd = np.zeros(K, dtype=np.int64)
+                _run_batch_v41(b_bodies, b_lens, arity_tab, int(T), int(max_steps), int(max_pairs),
+                               seeds_arr[j], image.slots, image.car, image.cdr,
+                               out[j], n_out[j], steps[j], depth[j], stop[j], pairs[j], b_ae, b_sd)
 
     telem = _round_telemetry(
         tsize, live_slots, self_rec_slots, ast_emit_slots, reuse_spans, max_call_depth,
