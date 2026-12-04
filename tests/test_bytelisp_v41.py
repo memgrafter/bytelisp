@@ -113,3 +113,23 @@ def test_v41_bootstrapping_chain_and_caps():
                                    T=16, max_steps=2000, max_pairs=128, max_image_pairs=10)
     assert res_cap["compile_committed"].tolist() == [True, False, False]
     assert res_cap["telemetry"]["t_image_capped"] == 1
+
+
+def test_v41_deep_self_recursion_is_linear_time():
+    """Regression test: deep self-recursive slot calls hitting 2M steps (~400k depth) must stay O(steps), not O(depth^3)."""
+    import time
+    from bytelisp_numba import run_round_batch
+
+    # Warm JIT
+    run_round_batch(["W0'!R00", "!R00"], np.array([[1], [2]], dtype=np.uint64), T=64, max_steps=1000, compile_max_steps=1000, version="v4.1")
+    t0 = time.time()
+    r = run_round_batch(["W0'!R00", "!R00"], np.array([[1], [2]], dtype=np.uint64), T=4095,
+                        max_steps=2_097_152, compile_max_steps=2_097_152, version="v4.1")
+    dt = time.time() - t0
+    assert dt < 1.0, f"deep self-recursion took {dt:.2f}s (expected < 1.0s)"
+    assert int(r["stop"][1, 0]) == 2
+    assert int(r["max_depth"][1, 0]) >= 300_000
+    assert r["telemetry"]["t_live_slots"] == 1
+    assert r["telemetry"]["t_self_rec"] == 1.0
+    assert r["telemetry"]["t_call_depth"] == 1
+

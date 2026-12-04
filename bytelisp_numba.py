@@ -67,7 +67,7 @@ class _InstrumentedMachine(Machine):
         self.compiled_slot_mask = np.zeros(self._tsize, dtype=np.bool_)
         self.ast_emit_count = 0
         self.max_slot_call_depth = 0
-        self._slot_stack: list[int] = []
+        self._slot_refcnt: dict[int, int] = {}
         self._last_read_slot = -1
         self._last_bang_src_slot = -1
 
@@ -170,22 +170,26 @@ class _InstrumentedMachine(Machine):
             call_slot = p_read_slot
             if call_slot >= 0:
                 self.call_mask[call_slot] = True
-                if call_slot in self._slot_stack:
+                if call_slot in self._slot_refcnt:
                     self.self_rec_mask[call_slot] = True
             if isinstance(p, tuple) and id(p) in self._dyn_pair_ids and self._is_valid_op_ast(p):
                 self.ast_emit_count += 1
-                for s_id in self._slot_stack:
-                    if s_id >= 0:
-                        self.ast_emit_mask[s_id] = True
-            self._slot_stack.append(call_slot)
+                for s_id in self._slot_refcnt:
+                    self.ast_emit_mask[s_id] = True
             if call_slot >= 0:
-                distinct_active = len({s_id for s_id in self._slot_stack if s_id >= 0})
+                self._slot_refcnt[call_slot] = self._slot_refcnt.get(call_slot, 0) + 1
+                distinct_active = len(self._slot_refcnt)
                 if distinct_active > self.max_slot_call_depth:
                     self.max_slot_call_depth = distinct_active
             try:
                 res = self.ev(p, q)
             finally:
-                self._slot_stack.pop()
+                if call_slot >= 0:
+                    rc = self._slot_refcnt[call_slot] - 1
+                    if rc == 0:
+                        del self._slot_refcnt[call_slot]
+                    else:
+                        self._slot_refcnt[call_slot] = rc
                 self.depth -= 1
             self._last_read_slot = -1
             self._last_bang_src_slot = call_slot
@@ -911,8 +915,10 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
     sp = 0
     est = np.empty(64, dtype=np.int64)
     esp = 0
-    slot_stack = np.empty(64, dtype=np.int64)
-    ssp = 0
+    slot_refcnt = np.zeros(tsize, dtype=np.int64)
+    active_slots = np.empty(tsize, dtype=np.int64)
+    active_pos = np.full(tsize, -1, dtype=np.int64)
+    n_active = 0
     rng = np.uint64(seed)
     hist = np.full(256, -1, dtype=np.int64)
     hhead = 0
@@ -1069,7 +1075,15 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                 cslot = frames[f, 8]
                 sp -= 1
                 depth -= 1
-                ssp -= 1
+                if cslot >= 0:
+                    slot_refcnt[cslot] -= 1
+                    if slot_refcnt[cslot] == 0:
+                        pos = active_pos[cslot]
+                        n_active -= 1
+                        last_s = active_slots[n_active]
+                        active_slots[pos] = last_s
+                        active_pos[last_s] = pos
+                        active_pos[cslot] = -1
                 last_read_slot = -1
                 last_bang_src = cslot
             elif op == 63:
@@ -1181,37 +1195,22 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                     cslot = p_read_slot
                     if cslot >= 0:
                         call_mask[cslot] = True
-                        for k_st in range(ssp):
-                            if slot_stack[k_st] == cslot:
-                                self_rec_mask[cslot] = True
-                                break
+                        if slot_refcnt[cslot] > 0:
+                            self_rec_mask[cslot] = True
                     if p >= 256 + npair_static:
                         hd = car[p - 256]
                         if 0 <= hd < 256 and arity[hd] > 0:
                             ast_emit_count += 1
-                            for k_st in range(ssp):
-                                s_id = slot_stack[k_st]
-                                if s_id >= 0:
-                                    ast_emit_mask[s_id] = True
-                    if ssp == slot_stack.shape[0]:
-                        slot_stack = _grow1(slot_stack, ssp + 1)
-                    slot_stack[ssp] = cslot
-                    ssp += 1
+                            for k_st in range(n_active):
+                                ast_emit_mask[active_slots[k_st]] = True
                     if cslot >= 0:
-                        dist_cnt = 0
-                        for k1 in range(ssp):
-                            s1 = slot_stack[k1]
-                            if s1 < 0:
-                                continue
-                            dup = False
-                            for k2 in range(k1):
-                                if slot_stack[k2] == s1:
-                                    dup = True
-                                    break
-                            if not dup:
-                                dist_cnt += 1
-                        if dist_cnt > max_slot_call_depth:
-                            max_slot_call_depth = dist_cnt
+                        if slot_refcnt[cslot] == 0:
+                            active_pos[cslot] = n_active
+                            active_slots[n_active] = cslot
+                            n_active += 1
+                        slot_refcnt[cslot] += 1
+                        if n_active > max_slot_call_depth:
+                            max_slot_call_depth = n_active
                     if sp == frames.shape[0]:
                         frames = _grow2(frames, sp + 1)
                     frames[sp, 0] = 256
