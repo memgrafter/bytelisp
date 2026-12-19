@@ -20,7 +20,8 @@ ARITY_V4_EXT = {
 }
 ARITY = {**ARITY_V1, **ARITY_V2_EXT, **ARITY_V3_EXT, **ARITY_V4_EXT}
 
-PROTOCOL_VERSIONS = ("v5.1",)
+ARITY_V6 = {**ARITY, "J": 3}
+PROTOCOL_VERSIONS = ("v5.1", "v6")
 BUFFER_VERSIONS = ("v5", *PROTOCOL_VERSIONS)
 WIDE_VERSIONS = ("v4.1", *BUFFER_VERSIONS)
 
@@ -32,6 +33,7 @@ VERSIONS = {
     "v4.1": tuple(ARITY),
     "v5": tuple(ARITY),
     "v5.1": tuple(ARITY),
+    "v6": tuple(ARITY_V6),
 }
 END = "F"
 NIL = None                      # false / empty; a pair is a 2-tuple; a byte is an int
@@ -48,7 +50,7 @@ def version_spec(version="v4"):
         raise ValueError(f"unknown version {version!r}: choose from {tuple(VERSIONS)}")
     syms = VERSIONS[version]
     body = "".join(syms)
-    return body, body + END, {c: ARITY[c] for c in syms}
+    return body, body + END, {c: ARITY_V6[c] for c in syms}
 
 
 HALT, OUTPUT, STEPS, MEMORY = 0, 1, 2, 3
@@ -159,7 +161,7 @@ class Machine:
             self.t = [NIL] * self._tsize    # 16-slot (v4) or 256-slot (v4.1) motif / rule table
         self.row = []
         self.pairs = 0
-        self.eval_calls = self.branches = self.coins = 0
+        self.eval_calls = self.fold_iterations = self.branches = self.coins = 0
         self.read_slots, self.write_slots, self.positions = set(), set(), set()
         self.inherited_reads = set()
 
@@ -243,6 +245,16 @@ class Machine:
         if c == "C":
             self.coins += 1
             return (yield self.arg(args, self.rng.randrange(256) & 1), a, False)
+        if c == "J":
+            count = yield self.arg(args, 0), a, False
+            acc = yield self.arg(args, 1), a, False
+            body = self.arg(args, 2)
+            for i in range(count if isinstance(count, int) else 0):
+                self.tick()
+                binding = self._alloc_pair(i, acc)
+                self.fold_iterations += 1
+                acc = yield body, binding, False
+            return acc
         if c == "U":
             cnt_v = yield self.arg(args, 0), a, False
             cnt = cnt_v if isinstance(cnt_v, int) else 0
@@ -375,7 +387,7 @@ def _result(output, trace, used, depth, stop, pairs):
 
 
 def _profile(m):
-    return dict(eval_calls=m.eval_calls,
+    return dict(eval_calls=m.eval_calls, fold_iterations=m.fold_iterations,
                 branches=m.branches, coins=m.coins, positions=sorted(m.positions),
                 inherited_reads=sorted(m.inherited_reads),
                 read_slots=sorted(m.read_slots), write_slots=sorted(m.write_slots))
@@ -536,7 +548,7 @@ def pack_batch(programs, seeds, **options):
 
 @dataclass(frozen=True)
 class EpisodeSpec:
-    """v5.1 execution contract. A schedule here is shared by rows, buffers= is per row."""
+    """v5.1/v6 execution contract. A schedule here is shared by rows, buffers= is per row."""
     version: str = "v5.1"
     input_source: str = "auto"
     input_schedule: tuple | None = None
@@ -565,7 +577,7 @@ class EpisodeSpec:
 
     def __post_init__(self):
         if self.version not in PROTOCOL_VERSIONS:
-            raise ValueError("EpisodeSpec requires v5.1")
+            raise ValueError("EpisodeSpec requires v5.1 or v6")
         if self.input_source not in ("auto", "finite_buffer", "random"):
             raise ValueError("unknown input source")
         if self.transition_commit not in ("commit_partial", "commit_on_halt", "rollback_on_resource_limit"):
@@ -893,6 +905,6 @@ if __name__ == "__main__":
     sys.setrecursionlimit(100000)
     version = "v4"
     args = sys.argv[1:]
-    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3", "--v4", "--v4.1", "--v5", "--v5.1"):
+    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3", "--v4", "--v4.1", "--v5", "--v5.1", "--v6"):
         version, args = args[0][2:], args[1:]
     print(Machine(seed=1, limit=16, version=version).run(args[0]))

@@ -9,7 +9,8 @@ bytelisp is a prefix-notation, bracket-free, name-free Lisp over bytes. Programs
 - **v4** (32 symbols + `F`): v3 + 4 motif-table, grammar, and history slice-copy primitives (`W`, `R`, `C`, `B`) for compact dictionaries, recursive PCFG/L-system expansion, and LZ77-style back-references.
 - **v4.1** (32 symbols + `F`) expands RAM to 256 slots and supports persistent REPL rounds.
 - **v5** (32 symbols + `F`) preserves v4.1 by default. See [the v5 specification](PROPOSAL_V5.md) for traced execution, finite input, indexed unfold, private setup, trajectories and row latents.
-- **v5.1** (32 symbols + `F`) adds bounded snapshots, explicit commit and silent-event policies, and isolated environment/agent message routing. See [the v5.1 protocol and measurements](PROPOSAL_V51.md).
+- **v5.1** (32 symbols + `F`) adds bounded snapshots, explicit commit and silent-event policies, and isolated environment/agent message routing.
+- **v6 experimental** (33 symbols + `F`) adds `J count initial body`. Each iteration binds `$` to (index, accumulator). See [the v5.1/v6 specification and measurements](PROPOSAL_V6.md) and [frontier examples](examples/frontier_v6_mutations.py).
 
 Every v1 program is a valid v2 program, every v2 program is a valid v3 program, and every v3 program is a valid v4 program, with identical semantics.
 
@@ -21,22 +22,8 @@ from bytelisp import run_traced, pack_batch
 assert run_traced("B__UxB_-vx$", buffer=b"abc", indexed=True, emit_last=True)["out"] == b"cba"
 row, = pack_batch(["X,R0"], [0], prelude="W0C0^0", buffers=[[b"A", b"B"]])
 assert row["out"] == b"A@BC"
+assert run_traced("JB__0+D$,", version="v6", buffer=[3, 1, 4])["out"] == bytes([8])
 ```
-
-Both backends select the v5.1 protocol when you pass an `EpisodeSpec`. Existing `pack_batch` calls default to v5. In this two-turn example the first input writes 7 into RAM silently. The second reads it back. Only the answer receives a target mask of 1.
-
-```python
-from bytelisp import EpisodeSpec, pack_batch
-
-spec = EpisodeSpec(turns=2, input_schedule=([0, 7], [1]),
-                   transition_commit="commit_on_halt", empty_event_policy="retain_public_input")
-row, = pack_batch(["?=,0AW0,R0"], [0], spec=spec)
-assert list(row["out"]) == [0, 7, 1, 7]
-assert list(row["mask"]) == [0, 0, 0, 1]
-assert row["ends"] == [2, 4]
-```
-
-Use `run_transition` to fork a `RAMSnapshot` and `interact_batch` to exchange messages between isolated programs. Run [the frontier demo](examples/frontier_v51_mutations.py) with `python examples/frontier_v51_mutations.py` to compare Python and Numba on mutation paths, stateful trajectories and closed-loop examples.
 
 ### Symbols
 
@@ -128,7 +115,7 @@ Three limits end an execution; none is an error: an output limit (bytes emitted)
 | `U*^^0^^^^0,:CB,^^^^0,` | v4 | 68 32 130 60 ... 68 32 130 60 ... | LZ77 local phrase cache: 50% copy 4B slice from output history, 50% fresh byte |
 
 ### Reference interpreter (Python)
-The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports v1 through v5.1 (default `"v4"`), using Python's `random.Random(seed)` by default.
+The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports v1 through v6 (default `"v4"`), using Python's `random.Random(seed)` by default.
 
 From the command line:
 ```bash
@@ -139,7 +126,7 @@ python bytelisp.py --v4 'U*^^0^^^^0,:CB,^^^^0,'
 ```
 
 ### Fast batch interpreter (Numba)
-`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting v1 through v5.1. It draws random bytes for `,` and `C` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
+`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting v1 through v6. It draws random bytes for `,` and `C` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
 
 ```python
 from bytelisp_numba import run_batch

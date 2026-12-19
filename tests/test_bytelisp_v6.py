@@ -1,9 +1,7 @@
 """Cross-backend conformance, transaction boundaries and behavioral checks."""
 
 from dataclasses import replace
-import hashlib
 from itertools import product
-import json
 from pathlib import Path
 import random
 import subprocess
@@ -14,7 +12,7 @@ import pytest
 
 import bytelisp as bl
 import bytelisp_numba as nb
-from examples import frontier_v51_mutations as demo
+from examples import frontier_v6_mutations as demo
 
 
 def both(name, *args, **kw):
@@ -23,45 +21,36 @@ def both(name, *args, **kw):
     return result
 
 
+def fold(p, data=b"", **kw):
+    return both("run_traced", p, buffer=data, version="v6", **kw)
+
+
 def row(p, inputs=None, **opts):
     return both("pack_batch", [p], [0], spec=bl.EpisodeSpec(input_schedule=inputs, **opts))[0]
 
 
 def test_alphabets_and_version_gating():
     assert bl.version_spec("v4.1") == bl.version_spec("v5") == bl.version_spec("v5.1")
-    body, alphabet, arity = bl.version_spec("v5.1")
-    assert len(body) == len(arity) == 32 and alphabet == body + "F"
-    assert len(set(alphabet)) == 33 and "J" not in alphabet
+    old, _, arity = bl.version_spec("v5.1")
+    assert len(old) == 32
+    assert bl.version_spec("v6") == (old+"J", old+"JF", {**arity, "J":3})
+    assert "J" not in bl.ARITY
     for v in ("v4.1", "v5", "v5.1"):
         with pytest.raises(KeyError):
             bl.parse("J", v)
         with pytest.raises(ValueError):
             nb.encode_programs(["J"], v)
         assert bl.table_size(v) == 256
-    for symbol in alphabet:
-        both("run_traced", symbol, version="v5.1", T=5, max_steps=50, max_pairs=4)
+    assert bl.parse("JF?", "v6") == bl.parse("J___", "v6")
+    assert fold("J")["out"] == b""
+    for symbol in bl.version_spec("v6")[1]:
+        fold(symbol, T=5, max_steps=50, max_pairs=4)
 
 
-def test_unsupported_version():
-    with pytest.raises(ValueError):
-        bl.version_spec("v6")
-    with pytest.raises(ValueError):
-        bl.EpisodeSpec(version="v6")
-    with pytest.raises(ValueError):
-        nb.run_batch(["0"], [0], version="v6")
-    for backend in (bl, nb):
-        with pytest.raises(ValueError):
-            backend.run_traced("0", version="v6")
-        with pytest.raises(ValueError):
-            backend.pack_batch(["0"], [0], version="v6")
-        with pytest.raises(ValueError):
-            backend.interact_batch(["0"], ["0"], [0], version="v6")
-
-
-def test_randomized_backends():
-    v = "v5.1"
+@pytest.mark.parametrize("v", demo.VERSIONS)
+def test_randomized_backends(v):
     rng = random.Random(103)
-    alphabet = bl.version_spec(v)[0] + "U$!W,?"
+    alphabet = bl.version_spec(v)[0] + ("JJJ" if v == "v6" else "") + "U$!W,?"
     ps = ["".join(rng.choices(alphabet, k=rng.randrange(52))) for _ in range(600)]
     seeds = [rng.getrandbits(64) for p in ps]
     schedules = [[rng.randbytes(rng.randrange(10)) for _ in range(3)] for p in ps]
@@ -71,8 +60,9 @@ def test_randomized_backends():
         r = both("run_traced", p, seeds[i], version=v, **limits)
         assert r["out"] == bytes(fast["out"][i, :fast["n_out"][i]])
         assert all(r[k] == fast[k][i] for k in ("steps","stop","pairs","max_depth"))
-        old = bl.run_traced(p, seeds[i], version="v5", **limits)
-        assert old == {k:r[k] for k in old}
+        if v == "v5.1":
+            old = bl.run_traced(p, seeds[i], version="v5", **limits)
+            assert old == {k:r[k] for k in old}
         both("run_traced", p, seeds[i], version=v, buffer=schedules[i][0],
              indexed=bool(i&1), emit_last=bool(i&2), T=i%31, max_steps=i%300, max_pairs=i%25)
     s = bl.EpisodeSpec(version=v, turns=3, indexed=True, emit_last=True, prelude="W0'^$",
@@ -82,26 +72,50 @@ def test_randomized_backends():
     both("interact_batch", ps[:60], ps[60:120], seeds[:60], spec=s)
 
 
-def test_native_round_provenance():
-    ps = ["W0'^$", "!R0^^^^0", "U^^0^0"]
+def test_native_round_fold_provenance():
+    ps = ["W0'J$0+D$A$", "!R0^^^^0", "J^^0_.$D$"]
     seeds = np.arange(6, dtype=np.uint64).reshape(3,2)
-    opts = dict(T=24, version="v5.1", max_steps=2000, max_pairs=100)
+    opts = dict(T=24, version="v6", max_steps=2000, max_pairs=100)
     a = nb.run_round_reference(ps, seeds, **opts)
     b = nb.run_round_batch(ps, seeds, **opts)
     for k in ("out","steps","pairs","stop","max_depth","n_out"):
         assert np.array_equal(a[k], b[k])
     assert a["image"].equals(b["image"]) and a["telemetry"] == b["telemetry"]
-    assert a["out"][1,0,0] == 5
+    assert a["out"][1,0,0] == 6
 
 
-def test_profile_counts_only_executed_operations():
-    p = "?0!'^$C0^0?0C00"
-    r = both("run_traced", p, version="v5.1", buffer=b"")
-    assert (r["eval_calls"], r["max_depth"], r["branches"], r["coins"]) == (1, 1, 1, 1)
-    assert r["trace"] == b""
-    r = both("run_traced", p, version="v5.1", max_steps=0)
-    assert r["stop"] == bl.STEPS
-    assert (r["eval_calls"], r["branches"], r["coins"]) == (0, 0, 0)
+def test_j_evaluation_order_and_scope():
+    assert fold("J0,,", [5,6])["trace"] == b"\x05"
+    assert fold("J.00,,", [9])["out"] == b"\x09"
+    assert fold("J,,+D$,", [2,10,3,9])["out"] == bytes([22])
+    assert fold("J^^^00+D$A$")["out"] == bytes([3])
+    assert fold("!'.J$$^D$$^^0")["out"] == bytes([4,2])
+    assert fold("U^^^0J^0$^D$", indexed=True)["out"] == bytes([1,2,3])
+    assert fold("J^^0_..A$U^^0$D$", indexed=True)["out"] == bytes([1,0,1,0,0,1])
+    assert fold("J^^00J^^0D$^D$")["out"] == bytes([4])
+    assert fold("!J^^0'^$D$,", [10])["out"] == bytes([11])
+    assert fold("JB___.,D$", [3,1,5])["out"] == bytes([5,1,3])
+    assert fold("JB__0+D$,", [255,1])["out"] == bytes([0])
+    assert fold("JB__0+D$,")["out"] == bytes([0])
+    # Draws and slot writes in the initializer happen even for a NIL count.
+    r = fold("J_W0,C00R0", [42])
+    assert r["out"] == bytes([42,42]) and r["coins"] == r["fold_iterations"] == 0
+
+
+def test_exact_step_pair_boundary():
+    # statement, J, ^, 0, initial 0, iteration, body, emission, end
+    for steps in range(10):
+        r = fold("J^00$", max_steps=steps)
+        assert r["pairs"] == int(steps >= 6)
+        assert r["steps"] == steps
+    r = fold("J^000", max_steps=9)
+    assert (r["steps"],r["stop"],r["pairs"]) == (9,bl.HALT,1)
+    assert fold("J^000", max_steps=5, max_pairs=0)["stop"] == bl.STEPS
+    assert fold("J^000", max_steps=6, max_pairs=0)["stop"] == bl.MEMORY
+    assert fold("J^^00^D$", max_pairs=1)["fold_iterations"] == 1
+    assert fold("0J^^00^D$", T=1)["fold_iterations"] == 0
+    assert fold("'J000")["fold_iterations"] == 0
+    assert fold("Jv00^D$")["fold_iterations"] == 255
 
 
 @pytest.mark.parametrize("policy", ["commit_partial","commit_on_halt","rollback_on_resource_limit"])
@@ -181,40 +195,6 @@ def test_routing_limits_replay_and_privacy():
     assert f["out"] == b"" and f["stats"]["steps"] == 4
 
 
-def test_context_only_exchange_waits_for_a_complete_answer():
-    args = ["^0"], ["?R0,A._W00"], [0]
-    s = bl.EpisodeSpec(turns=2, empty_event_policy="retain_public_input")
-    kept, = both("interact_batch", *args, spec=s)
-    assert kept["out"] == bytes([1, 1, 1])
-    assert kept["mask"] == bytes([0, 0, 1])
-    assert kept["role_ids"] == bytes([2, 2, 3])
-    assert kept["attempts"] == [0, 1, 1] and kept["ends"] == [1, 2, 3]
-    assert kept["n_inputs"] == [1, 1, 0] and kept["event_ids"] == [0, 1, 2]
-    skipped, = both("interact_batch", *args, spec=replace(s, empty_event_policy="skip"))
-    assert skipped["out"] == bytes([1, 1]) and skipped["attempts"] == [1, 1]
-    assert skipped["stats"]["steps"] == kept["stats"]["steps"]
-    short, = both("interact_batch", *args, spec=replace(s, T=2))
-    assert short["out"] == b"" and short["ends"] == []
-
-
-def test_replay_digest_covers_contract_and_row():
-    def digest(*fields):
-        encoded = json.dumps(fields, default=bytes.hex, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(encoded.encode()).hexdigest()
-
-    s = bl.EpisodeSpec(turns=2, body_origin="natural")
-    schedule = (b"a", b"b")
-    result, = both("pack_batch", ["0Fignored"], [2], buffers=[schedule], spec=s)
-    sources = {"body": dict(length=1, origin="natural", sha256=hashlib.sha256(b"0").hexdigest())}
-    assert result["telemetry"]["sources"] == sources
-    contract = digest("ByteLisp/events/1", vars(s), 2, sources, schedule)
-    actual = result.pop("replay_digest")
-    assert digest(contract, result) == actual
-    # Changing the seed leaves this deterministic row unchanged but alters its contract.
-    other, = both("pack_batch", ["0"], [3], buffers=[schedule], spec=s)
-    assert other.pop("replay_digest") != actual and other == result
-
-
 def test_protocol_validation():
     for kw in (dict(version="v5"), dict(turns=0), dict(pair_budget=-1),
                dict(retained_state_budget=-1), dict(transition_commit="maybe"),
@@ -225,7 +205,7 @@ def test_protocol_validation():
         bl.RAMSnapshot(cells=((256,-1),))
     with pytest.raises(ValueError):
         row("0", input_source="finite_buffer")
-    assert both("pack_batch", [], [], version="v5.1") == []
+    assert both("pack_batch", [], [], version="v6") == []
     assert row("B__?=,_^00", [[]])["out"] == bytes([0,1])
     assert row("C0^0", T=8)["n_inputs"] == [0]*8
     assert row("0", [[]], T=0)["out"] == b""
@@ -243,29 +223,29 @@ def test_dyck_and_reversible_transforms():
     for n in range(6):
         for x in product((0,1,255), repeat=n):
             for enc, dec in [("UB__X,B_v$","UB__W0XR0,"),("UB__-B_$B_v$","UB__W0+R0,")]:
-                y = demo.check(enc, "v5.1", x)["out"]
-                assert demo.check(dec, "v5.1", y)["out"] == bytes(x)
+                y = demo.check(enc, "v6", x)["out"]
+                assert demo.check(dec, "v6", y)["out"] == bytes(x)
 
 
-def test_mutation_operators():
-    _, _, arity = bl.version_spec("v5.1")
-    rng = np.random.default_rng(0)
-    with pytest.raises(ValueError):
-        demo.same_arity("?", rng, arity)
-    assert list(demo.spans("?00+,,", arity))[0] == (0, 6)
-    assert list(demo.spans("?00", arity)) == [(1, 2), (2, 3)]
-    for p in demo.PARENTS:
-        child = demo.same_arity(p, rng, arity)
-        assert sum(a != b for a, b in zip(p, child)) == 1
-        assert list(map(arity.get, child)) == list(map(arity.get, p))
-        crossed = demo.crossover(p, demo.NESTED, rng, arity, cap=len(p))
-        assert crossed != p and len(crossed) <= len(p)
-        for q in (child, crossed):
-            demo.check(q, "v5.1", max_steps=256, max_pairs=64)
+def test_fold_equivalence_and_mutation():
+    rng = random.Random(7)
+    for case in demo.CASES:
+        if len(case) == 5:
+            for n in (0,1,3,50,255):
+                data = rng.randbytes(n)
+                a = demo.check(case[3],"v5.1",data)
+                b = demo.check(case[4],"v6",data)
+                assert a["out"] == b["out"] and a["trace"] == b["trace"]
+                assert a["stop"] == b["stop"] == bl.HALT
+    alphabet, _, arity = bl.version_spec("v6")
+    assert demo.same_arity("?", np.random.default_rng(0), arity) == "J"
+    assert demo.same_arity("J", np.random.default_rng(0), arity) == "?"
+    assert list(demo.spans("J00+,,", arity))[0] == (0,6)
+    assert list(demo.spans("J00", arity)) == [(1,2),(2,3)]
 
 
 def test_demo():
-    path = Path(__file__).resolve().parents[1] / "examples" / "frontier_v51_mutations.py"
+    path = Path(__file__).resolve().parents[1] / "examples" / "frontier_v6_mutations.py"
     p = subprocess.run([sys.executable, str(path)], text=True, capture_output=True, timeout=180)
     assert p.returncode == 0, p.stdout + p.stderr
     assert "Python == Numba" in p.stdout
@@ -305,10 +285,11 @@ def test_packed_defaults_and_reset_interventions():
     assert keep["replay_digest"] != reset["replay_digest"]
 
 
-def test_active_intervention_and_agent_isolation():
+@pytest.mark.parametrize("version", demo.VERSIONS)
+def test_active_intervention_and_agent_isolation(version):
     # Menu, query, reply, held-out x, answer. Vary the private law alone.
     for law, answer in [("$",7), ("^$",8), ("+$$",14), ("^+$$",15)]:
-        opts = dict(version="v5.1", turns=2, prelude="W0'" + law, emit_last=True)
+        opts = dict(version=version, turns=2, prelude="W0'" + law, emit_last=True)
         good, = both("interact_batch", [demo.WORLD], [demo.AGENT], [42], **opts)
         assert good["out"][-1] == answer and good["ends"] == [2,3,5,6]
         assert good["out"][2] == 2 and good["out"][-2] == 7

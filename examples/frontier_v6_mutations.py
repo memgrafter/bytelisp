@@ -1,4 +1,4 @@
-"""Reproduce the v5.1 frontier witnesses, edit paths and matched probes."""
+"""Reproduce the v5.1 and v6 frontier witnesses, edit paths and matched probes."""
 from itertools import product
 from pathlib import Path
 import sys
@@ -12,7 +12,7 @@ import bytelisp as bl
 import bytelisp_numba as nb
 from examples.frontier_v5_mutations import mutate, SORT, REGEX, REWRITE, DP, RUNS
 
-VERSION = "v5.1"
+VERSIONS = ("v5.1", "v6")
 DATA = [3, 1, 4, 1, 5]
 NESTED = "W0'?=$0^$v$!'!R0$CB_00"
 QUINE = "'.A''_.$'!xx!xx"
@@ -28,7 +28,7 @@ CULTURE = "?=,0A._W0'^$?=,0A._W^0'!R0!R0$?=,0A._W0'v$!R^0,"
 SIGNAL = "?R^0XR0X,C0^0XR0W^00"
 RECEIVE = "?R0X,R0XW0,R0"
 
-# Each tuple gives task, input, expected result and source.
+# Each tuple gives task, input, expected result, existing spelling and optional fold.
 CASES = [
     ("length", DATA, [5], "B__"),
     ("first", DATA, [3], "B_0"),
@@ -38,15 +38,15 @@ CASES = [
     ("left", DATA, DATA[1:], "UB__B_^$"),
     ("right", DATA, DATA[:-1], "UB__B_v$"),
     ("reverse", DATA, DATA[::-1], "B__UxB_-vx$"),
-    ("stack reverse", DATA, DATA[::-1], "UB__W0.,R0R0"),
+    ("stack reverse", DATA, DATA[::-1], "UB__W0.,R0R0", "JB___.,D$"),
     ("sum scan", DATA, [3, 4, 8, 9, 14], "UB__W0+R0,"),
     ("xor scan", DATA, [3, 2, 6, 7, 2], "UB__W0XR0,"),
-    ("sum", DATA, [14], "UB__W0+R0,+0R0"),
-    ("xor", DATA, [2], "UB__W0XR0,+0R0"),
+    ("sum", DATA, [14], "UB__W0+R0,+0R0", "JB__0+D$,"),
+    ("xor", DATA, [2], "UB__W0XR0,+0R0", "JB__0XD$,"),
     ("max scan", DATA, [3, 3, 4, 4, 5], "UB__W0?<B_$R0R0B_$"),
     ("Horner scan", DATA, [3, 7, 18, 37, 79], "UB__W0+*R0^^0,"),
-    ("Horner", DATA, [79], "UB__W0+*R0^^0,+0R0"),
-    ("zero count", [0, 1, 0, 2, 0], [3], "UB__W0+R0=,0+0R0"),
+    ("Horner", DATA, [79], "UB__W0+*R0^^0,+0R0", "JB__0+*D$^^0,"),
+    ("zero count", [0, 1, 0, 2, 0], [3], "UB__W0+R0=,0+0R0", "JB__0+D$=,0"),
     ("frequency", DATA, [1, 2, 1, 2, 1], "UB__WB_$^RB_$UB__RB_$"),
     ("neighbor xor", DATA, [1, 7, 0, 1, 1], "UB__XB_v$B_^$"),
     ("neighbor sum", DATA, [1, 7, 2, 9, 1], "UB__+B_v$B_^$"),
@@ -77,18 +77,22 @@ def check(p, version, data=DATA, seed=0, last=True, **limits):
 
 
 def class_one():
-    v = VERSION
-    for name, data, answer, p in CASES:
-        r = check(p, v, data)
-        assert r["stop"] == bl.HALT and list(r["out"]) == answer, (name, v, r)
-        print(name, p, f"{len(p)}B/{r['steps']}steps", data, "->", answer)
-    for seed, y in enumerate([2, 1]):
-        r = check(NESTED, v, seed=seed)
-        assert r["max_depth"] == 2 and r["out"] == bytes([y])
-    for x in (DATA, [], [255, 0, 1]):
-        for encoder, decoder in (("UB__X,B_v$", "UB__W0XR0,"), ("UB__-B_$B_v$", "UB__W0+R0,")):
-            encoded = check(encoder, v, x)["out"]
-            assert check(decoder, v, encoded)["out"] == bytes(x)
+    for name, data, answer, p, *alt in CASES:
+        programs = (p, alt[0] if alt else p)
+        desc = []
+        for v, code in zip(VERSIONS, programs):
+            r = check(code, v, data)
+            assert r["stop"] == bl.HALT and list(r["out"]) == answer, (name, v, r)
+            desc.append(f"{code} {len(code)}B/{r['steps']}steps")
+        print(name, " | ".join(desc), data, "->", answer)
+    for v in VERSIONS:
+        for seed, y in enumerate([2, 1]):
+            r = check(NESTED, v, seed=seed)
+            assert r["max_depth"] == 2 and r["out"] == bytes([y])
+        for x in (DATA, [], [255, 0, 1]):
+            for encoder, decoder in (("UB__X,B_v$", "UB__W0XR0,"), ("UB__-B_$B_v$", "UB__W0+R0,")):
+                encoded = check(encoder, v, x)["out"]
+                assert check(decoder, v, encoded)["out"] == bytes(x)
 
 
 def legacy():
@@ -105,14 +109,16 @@ def legacy():
     ]:
         r = check(old, "v4.1", None, last=False, indexed=False)
         assert r["stop"] == bl.HALT
-        new = next(c[3] for c in CASES if c[0] == name)
-        new_run = check(new, VERSION, r["trace"])
-        assert new_run["stop"] == bl.HALT
-        if name == "quine":
-            assert r["out"] == old.encode() and new_run["out"] == new.encode()
-        else:
-            assert new_run["out"] == r["out"]
-        print("v4.1 / v5.1", name, old, (len(old), r["steps"]), new, (len(new), new_run["steps"]))
+        _, _, _, p, *alt = next(c for c in CASES if c[0] == name)
+        counts = []
+        for v, new in zip(VERSIONS, (p, alt[0] if alt else p)):
+            new_run = check(new, v, r["trace"])
+            if name == "quine":
+                assert r["out"] == old.encode() and new_run["out"] == new.encode()
+            else:
+                assert new_run["out"] == r["out"]
+            counts.append((len(new), new_run["steps"]))
+        print("v4.1 / v5.1 / v6", name, old, (len(old), r["steps"]), *counts)
 
 
 def outputs(row):
@@ -173,7 +179,7 @@ def class_two(v):
     # Feedback bit zero keeps the executable policy, one installs decrement.
     trajectory(v, "policy", "?=,0_W0'v$!R0,", [[0,3],[1,3],[0,7]], [[4],[2],[6]], 3, "W0'^$")
     # Eliminate inconsistent programs 0, $, ^$ using exact relative g0 masses.
-    weight = "A'!__"
+    weight = "A'!__" if v == "v5.1" else "^A'!__"
     w = len(bl.version_spec(v)[1])
     setup = "W0" + weight + "W^0" + weight + "W^^0^0"
     update = ",,..W0?=!'0yxR00W^0?=!'$yxR^00W^^0?=!'^$yxR^^00"
@@ -251,11 +257,14 @@ CHAINS = [
 
 
 def traversal(v):
-    for j, chain in enumerate(CHAINS):
+    chains = CHAINS + ([["?B__0+D$,", "JB__0+D$,", "?B__0+D$,"]] if v == "v6" else [])
+    for j, chain in enumerate(chains):
         for i, target in enumerate(chain):
             p = edit(chain[i-1], target, v) if i else target
             r = check(p, v, None if j == 4 else DATA, last=j not in (0, 1, 4), T=16)
             print(v, "edit" if i else "start", p, list(r["out"]), bl.STOP_NAMES[r["stop"]])
+            if j == 6:
+                assert list(r["out"]) == ([14] if p.startswith("J") else [0])
     for p, y in (("UB__^B_$", [4,2,5,2,6]), ("UB__W$B_$", DATA),
                  ("UB__B_B_$", [1,1,5,1]), ("UB__?=B_$^0_B_$", [3,4,5])):
         assert list(check(p,v)["out"]) == y
@@ -313,7 +322,7 @@ def benchmark(v, operator, draws=128):
     alphabet, _, arity = bl.version_spec(v)
     rng = np.random.default_rng(20261218)
     programs, signatures = set(), set()
-    good = deep = shaped = 0
+    good = deep = hits = shaped = control_hits = 0
     for p in PARENTS:
         lengths = [len(check(p, v, x, i)["out"]) for i, x in enumerate(PROBES)]
         for _ in range(draws):
@@ -331,9 +340,12 @@ def benchmark(v, operator, draws=128):
             if all(r["stop"] == bl.HALT and r["out"] for r in res):
                 good += 1
                 deep += int(any(r["max_depth"] >= 2 for r in res))
+                used_fold = any(r["fold_iterations"] for r in res)
+                hits += int(used_fold)
+                control_hits += int(used_fold and p == PARENTS[-1])
                 shaped += int([len(r["out"]) for r in res] == lengths)
     return dict(draws=draws*len(PARENTS), programs=len(programs), outputs=len(signatures),
-                nonempty_halts=good, depth2=deep, shape=shaped)
+                nonempty_halts=good, depth2=deep, folds=hits, from_ternary_control=control_hits, shape=shaped)
 
 
 def frontier_diagnostics(row, *, arith, conditional, structural, memory, depth1, depth2,
@@ -351,11 +363,11 @@ def frontier_diagnostics(row, *, arith, conditional, structural, memory, depth1,
 def main():
     legacy()
     class_one()
-    v = VERSION
-    class_two(v)
-    traversal(v)
-    for operator in ("one_edit", "same_arity", "crossover"):
-        print(v, operator, benchmark(v, operator))
+    for v in VERSIONS:
+        class_two(v)
+        traversal(v)
+        for operator in ("one_edit", "same_arity", "crossover"):
+            print(v, operator, benchmark(v, operator))
     print("Python == Numba on all witnesses, traversals and mutation probes")
 
 

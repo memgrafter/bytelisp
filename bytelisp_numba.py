@@ -1,4 +1,4 @@
-"""Fast parallel batch interpreter for bytelisp (v1 through v5.1) using Numba.
+"""Fast parallel batch interpreter for bytelisp (v1 through v6) using Numba.
 
 Matches ``bytelisp.Machine(..., rng=SplitMix64(seed), version=version)`` 1:1 on output bytes,
 emitted length, step count, max eval depth, stop reason, and pair allocations.
@@ -97,6 +97,14 @@ class _InstrumentedMachine(Machine):
             return self.ev(self.arg(args, 1 if self.ev(self.arg(args, 0), a) is not NIL else 2), a)
         if c == "C":
             return self.ev(self.arg(args, 0 if (self.rng.randrange(256) & 1) == 0 else 1), a)
+        if c == "J":
+            count = self.ev(self.arg(args, 0), a)
+            acc = self.ev(self.arg(args, 1), a)
+            for i in range(count if isinstance(count, int) else 0):
+                self.tick()
+                acc = self.ev(self.arg(args, 2), self._alloc_pair(i, acc))
+            self._last_read_slot = self._last_bang_src_slot = -1
+            return acc
         if c == "U":
             cnt_v = self.ev(self.arg(args, 0), a)
             cnt = cnt_v if isinstance(cnt_v, int) else 0
@@ -377,7 +385,7 @@ for _vname, _vsyms in VERSIONS.items():
     _at = np.zeros(256, dtype=np.int64)
     _vt = np.zeros(256, dtype=np.bool_)
     for _c in _vsyms:
-        _at[ord(_c)] = ARITY[_c]
+        _at[ord(_c)] = bl.ARITY_V6[_c]
         _vt[ord(_c)] = True
     _VERSION_TABLES[_vname] = (_at, _vt)
 
@@ -839,7 +847,7 @@ class _IO(NamedTuple):
     buffer: np.ndarray
     size: int  # -1 for the original RNG stream
     trace: np.ndarray
-    counts: np.ndarray  # reads, RNG changed, eval calls, branch tests, C draws
+    counts: np.ndarray  # reads, RNG changed, eval calls, J frames, branch tests, C draws
     positions: np.ndarray
     inherited: np.ndarray
     indexed: bool
@@ -851,7 +859,7 @@ class _IO(NamedTuple):
 def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                  init_tbl, init_car, init_cdr,
                  read_mask, write_mask, call_mask, self_rec_mask, ast_emit_mask, compiled_slot_mask, io=None):
-    """v4.1 through v5.1. Numba specializes away the optional I/O path for ordinary runs."""
+    """v4.1 through v6. Numba specializes away the optional I/O path for ordinary runs."""
     reads = 0
     visible = True
     tsize = init_tbl.shape[0]
@@ -1022,14 +1030,14 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                     mode = 2
                 elif head == 67:
                     if io is not None:
-                        io.counts[4] += 1
+                        io.counts[5] += 1
                     rng, z = _splitmix(rng)
                     t = _arg(car, cdr, args, 0 if (np.int64(z >> np.uint64(56)) & 1) == 0 else 1)
                 else:
                     if sp == frames.shape[0]:
                         frames = _grow2(frames, sp + 1)
                     if io is not None and head == 63:
-                        io.counts[3] += 1
+                        io.counts[4] += 1
                     frames[sp, 0] = head
                     frames[sp, 1] = 0
                     frames[sp, 2] = args
@@ -1104,6 +1112,39 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                 a = frames[f, 3]
                 t = _arg(car, cdr, frames[f, 2], 1 if r != -1 else 2)
                 mode = 1
+            elif op == 74:  # J. Frame columns 4 and 5 hold count and next index.
+                if frames[f, 1] == 0:
+                    frames[f, 4] = r if 0 <= r < 256 else 0
+                    frames[f, 5] = 0
+                    frames[f, 1] = 1
+                    t = _arg(car, cdr, frames[f, 2], 1)
+                    a = frames[f, 3]
+                    mode = 1
+                elif frames[f, 5] == frames[f, 4]:
+                    sp -= 1
+                    last_read_slot = -1
+                    last_bang_src = -1
+                else:
+                    # r is the initial value or the preceding body result.
+                    if used >= max_steps:
+                        stop = 2
+                        break
+                    used += 1
+                    if npair - npair_static >= max_pairs:
+                        stop = 3
+                        break
+                    if npair == car.shape[0]:
+                        car = _grow1(car, npair + 1)
+                        cdr = _grow1(cdr, npair + 1)
+                    car[npair] = frames[f, 5]
+                    cdr[npair] = r
+                    a = 256 + npair
+                    npair += 1
+                    frames[f, 5] += 1
+                    if io is not None:
+                        io.counts[3] += 1
+                    t = _arg(car, cdr, frames[f, 2], 2)
+                    mode = 1
             elif op == 85:
                 if frames[f, 1] == 0:
                     cnt = r if 0 <= r < 256 else 0
@@ -1393,9 +1434,7 @@ def run_batch(programs: list[str | bytes], seeds: np.ndarray | list[int], T: int
     if arity_tables is not None:
         arity_tab, valid_tab = arity_tables
     else:
-        if version not in _VERSION_TABLES:
-            raise ValueError(f"unknown version {version!r}: choose from {tuple(VERSIONS)}")
-        arity_tab, valid_tab = _VERSION_TABLES[version]
+        arity_tab, valid_tab = _VERSION_TABLES[version] if version in _VERSION_TABLES else _VERSION_TABLES["v4"]
     bodies, lens = encode_programs(programs, version=version, valid_tab=valid_tab)
     B = len(programs)
     seeds_arr = np.asarray(seeds, dtype=np.uint64)
@@ -1707,7 +1746,7 @@ def _execute(program, seed, budget, table, data, size, private, opt, output, tra
     slots, car, cdr = table
     # Position and provenance masks are write-only and discarded for v5 rows.
     scratch = np.zeros(256, dtype=np.bool_)
-    io = _IO(data, size, trace, np.zeros(5, dtype=np.int64), scratch, scratch, opt.indexed, opt.emit_last, private)
+    io = _IO(data, size, trace, np.zeros(6, dtype=np.int64), scratch, scratch, opt.indexed, opt.emit_last, private)
     n, used, d, stop, built, _, _, tbl, left, right = _run_one_v41(
         body, length, arity, opt.cap, budget, opt.pairs, seed, output, slots, car, cdr,
         scratch, scratch, scratch, scratch, scratch, scratch, io)
@@ -1718,7 +1757,7 @@ def _profiled(program, seed, data, size, cap, steps, pairs, indexed, emit_last, 
     bodies, lens = encode_programs([program], version)
     out = np.empty(cap, dtype=np.uint8)
     trace = np.empty(steps if size < 0 else size, dtype=np.uint8)
-    io = _IO(data, size, trace, np.zeros(5, dtype=np.int64), np.zeros(256, dtype=np.bool_),
+    io = _IO(data, size, trace, np.zeros(6, dtype=np.int64), np.zeros(256, dtype=np.bool_),
              np.zeros(256, dtype=np.bool_), indexed, emit_last, private)
     read, write, scratch = np.zeros((3, 256), dtype=np.bool_)
     n, used, d, stop, built, _, _, tbl, left, right = _run_one_v41(
@@ -1726,8 +1765,8 @@ def _profiled(program, seed, data, size, cap, steps, pairs, indexed, emit_last, 
         np.uint64(int(seed) & ((1 << 64) - 1)), out, img.slots, img.car, img.cdr,
         read, write, scratch, scratch, scratch, scratch, io)
     result = bl._result(out[:n], trace[:io.counts[0]], used, d, stop, built)
-    result.update(eval_calls=int(io.counts[2]),
-                  branches=int(io.counts[3]), coins=int(io.counts[4]),
+    result.update(eval_calls=int(io.counts[2]), fold_iterations=int(io.counts[3]),
+                  branches=int(io.counts[4]), coins=int(io.counts[5]),
                   read_slots=np.flatnonzero(read).tolist(), write_slots=np.flatnonzero(write).tolist(),
                   positions=np.flatnonzero(io.positions).tolist(),
                   inherited_reads=np.flatnonzero(io.inherited).tolist())
@@ -1772,7 +1811,7 @@ def _pack_batch(bodies, lengths, setups, setup_lengths, present, arity, initial,
 
 
 def pack_batch(programs, seeds, **options):
-    """Use the parallel v5 packer or compiled turns with the v5.1 host protocol."""
+    """Use the parallel v5 packer or compiled turns with the v5.1/v6 host protocol."""
     if "spec" in options or options.get("version") in bl.PROTOCOL_VERSIONS:
         return bl._episodes(_compiled_call, programs, seeds, **options)
     T, opt, seeds, setups, schedules = bl._prepare(programs, seeds, **options)
