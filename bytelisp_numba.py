@@ -1,4 +1,4 @@
-"""Fast parallel batch interpreter for bytelisp (v1 through v5) using Numba.
+"""Fast parallel batch interpreter for bytelisp (v1 through v5.1) using Numba.
 
 Matches ``bytelisp.Machine(..., rng=SplitMix64(seed), version=version)`` 1:1 on output bytes,
 emitted length, step count, max eval depth, stop reason, and pair allocations.
@@ -14,7 +14,7 @@ from numba import njit, prange
 
 import bytelisp as bl
 from bytelisp import (
-    ARITY,
+    ARITY, EpisodeSpec, RAMSnapshot,
     HALT, OUTPUT, STEPS, MEMORY, STOP_NAMES,
     SplitMix64, splitmix64,
     END,
@@ -839,7 +839,9 @@ class _IO(NamedTuple):
     buffer: np.ndarray
     size: int  # -1 for the original RNG stream
     trace: np.ndarray
-    counts: np.ndarray
+    counts: np.ndarray  # reads, RNG changed, eval calls, branch tests, C draws
+    positions: np.ndarray
+    inherited: np.ndarray
     indexed: bool
     emit_last: bool
     private: bool
@@ -849,7 +851,7 @@ class _IO(NamedTuple):
 def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                  init_tbl, init_car, init_cdr,
                  read_mask, write_mask, call_mask, self_rec_mask, ast_emit_mask, compiled_slot_mask, io=None):
-    """v4.1/v5 executor. Numba specializes away the optional I/O path for ordinary runs."""
+    """v4.1 through v5.1. Numba specializes away the optional I/O path for ordinary runs."""
     reads = 0
     visible = True
     tsize = init_tbl.shape[0]
@@ -992,6 +994,8 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                         rng, z = _splitmix(rng)
                         r = np.int64(z >> np.uint64(56))
                     if io is not None and r >= 0:
+                        if io.size >= 0:
+                            io.positions[reads] = True
                         if reads < len(io.trace):
                             io.trace[reads] = r
                         reads += 1
@@ -1017,11 +1021,15 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                     r = _arg(car, cdr, args, 0)
                     mode = 2
                 elif head == 67:
+                    if io is not None:
+                        io.counts[4] += 1
                     rng, z = _splitmix(rng)
                     t = _arg(car, cdr, args, 0 if (np.int64(z >> np.uint64(56)) & 1) == 0 else 1)
                 else:
                     if sp == frames.shape[0]:
                         frames = _grow2(frames, sp + 1)
+                    if io is not None and head == 63:
+                        io.counts[3] += 1
                     frames[sp, 0] = head
                     frames[sp, 1] = 0
                     frames[sp, 2] = args
@@ -1167,6 +1175,8 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
             elif op == 82:
                 sp -= 1
                 idx = (r & tmask) if 0 <= r < 256 else 0
+                if io is not None and not write_mask[idx]:
+                    io.inherited[idx] = True
                 read_mask[idx] = True
                 r = tbl[idx]
                 last_read_slot = idx
@@ -1198,6 +1208,8 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                     r = 256 + npair
                     npair += 1
                 elif op == 33:
+                    if io is not None:
+                        io.counts[2] += 1
                     depth += 1
                     if depth > maxdepth:
                         maxdepth = depth
@@ -1243,6 +1255,7 @@ def _run_one_v41(body, blen, arity, T, max_steps, max_pairs, seed, out_row,
                     if io is not None and io.size >= 0 and p == -1:
                         r = io.size if q == -1 else -1
                         if 0 <= q < io.size:
+                            io.positions[q] = True
                             r = np.int64(io.buffer[q])
                         continue
                     cnt = q if 0 <= q < 256 else 0
@@ -1380,7 +1393,9 @@ def run_batch(programs: list[str | bytes], seeds: np.ndarray | list[int], T: int
     if arity_tables is not None:
         arity_tab, valid_tab = arity_tables
     else:
-        arity_tab, valid_tab = _VERSION_TABLES[version] if version in _VERSION_TABLES else _VERSION_TABLES["v4"]
+        if version not in _VERSION_TABLES:
+            raise ValueError(f"unknown version {version!r}: choose from {tuple(VERSIONS)}")
+        arity_tab, valid_tab = _VERSION_TABLES[version]
     bodies, lens = encode_programs(programs, version=version, valid_tab=valid_tab)
     B = len(programs)
     seeds_arr = np.asarray(seeds, dtype=np.uint64)
@@ -1392,7 +1407,7 @@ def run_batch(programs: list[str | bytes], seeds: np.ndarray | list[int], T: int
     depth = np.zeros(B, dtype=np.int64)
     stop = np.zeros(B, dtype=np.int64)
     pairs = np.zeros(B, dtype=np.int64)
-    if version in ("v4.1", "v5") or init_image is not None:
+    if version in bl.WIDE_VERSIONS or init_image is not None:
         img = PersistentImage(table_size(version)) if init_image is None else init_image
         ast_emits = np.zeros(B, dtype=np.int64)
         slot_depths = np.zeros(B, dtype=np.int64)
@@ -1461,8 +1476,8 @@ def _execute_round_2phase(programs: list[str | bytes], eval_seeds: np.ndarray, *
                           compile_max_steps: int | None = None, compile_max_pairs: int | None = None,
                           compile_seed: int = 0, max_image_pairs: int = 16_384, max_consec_defs: int = 8,
                           version: str = "v4.1", init_image: PersistentImage | None = None) -> dict:
-    if version not in ("v4.1", "v5"):
-        raise ValueError(f"2-phase persistent REPL requires v4.1 or v5, got {version!r}")
+    if version not in bl.WIDE_VERSIONS:
+        raise ValueError(f"2-phase persistent REPL requires v4.1 or later, got {version!r}")
     N = len(programs)
     seeds_arr = np.asarray(eval_seeds, dtype=np.uint64)
     if seeds_arr.ndim == 1:
@@ -1690,13 +1705,33 @@ class MilestoneTracker:
 def _execute(program, seed, budget, table, data, size, private, opt, output, trace):
     body, length, arity = program
     slots, car, cdr = table
-    # Provenance masks are write-only and discarded for independent rows.
-    scratch = np.zeros(len(slots), dtype=np.bool_)
-    io = _IO(data, size, trace, np.zeros(2, dtype=np.int64), opt.indexed, opt.emit_last, private)
+    # Position and provenance masks are write-only and discarded for v5 rows.
+    scratch = np.zeros(256, dtype=np.bool_)
+    io = _IO(data, size, trace, np.zeros(5, dtype=np.int64), scratch, scratch, opt.indexed, opt.emit_last, private)
     n, used, d, stop, built, _, _, tbl, left, right = _run_one_v41(
         body, length, arity, opt.cap, budget, opt.pairs, seed, output, slots, car, cdr,
         scratch, scratch, scratch, scratch, scratch, scratch, io)
     return n, used, d, stop, built, io.counts[0], io.counts[1] != 0, (tbl, left, right)
+
+
+def _profiled(program, seed, data, size, cap, steps, pairs, indexed, emit_last, version, private, img):
+    bodies, lens = encode_programs([program], version)
+    out = np.empty(cap, dtype=np.uint8)
+    trace = np.empty(steps if size < 0 else size, dtype=np.uint8)
+    io = _IO(data, size, trace, np.zeros(5, dtype=np.int64), np.zeros(256, dtype=np.bool_),
+             np.zeros(256, dtype=np.bool_), indexed, emit_last, private)
+    read, write, scratch = np.zeros((3, 256), dtype=np.bool_)
+    n, used, d, stop, built, _, _, tbl, left, right = _run_one_v41(
+        bodies[0], lens[0], _VERSION_TABLES[version][0], cap, steps, pairs,
+        np.uint64(int(seed) & ((1 << 64) - 1)), out, img.slots, img.car, img.cdr,
+        read, write, scratch, scratch, scratch, scratch, io)
+    result = bl._result(out[:n], trace[:io.counts[0]], used, d, stop, built)
+    result.update(eval_calls=int(io.counts[2]),
+                  branches=int(io.counts[3]), coins=int(io.counts[4]),
+                  read_slots=np.flatnonzero(read).tolist(), write_slots=np.flatnonzero(write).tolist(),
+                  positions=np.flatnonzero(io.positions).tolist(),
+                  inherited_reads=np.flatnonzero(io.inherited).tolist())
+    return result, (tbl, left, right)
 
 
 def run_traced(program, seed=0, *, T=4095, max_steps=1 << 20, max_pairs=1 << 16,
@@ -1704,10 +1739,13 @@ def run_traced(program, seed=0, *, T=4095, max_steps=1 << 20, max_pairs=1 << 16,
     """Compiled equivalent of bytelisp.run_traced."""
     bl._check_modes(version, buffer, indexed, emit_last)
     bl._check_limits(T, max_steps, max_pairs)
-    bodies, lens = encode_programs([program], version)
     opt = bl._Options(T, max_steps, max_steps, max_pairs, True, True, 1, indexed, emit_last, version)
     data = np.array([], dtype=np.uint8) if buffer is None else np.frombuffer(bl._buffer(buffer), np.uint8).copy()
     size = -1 if buffer is None else len(data)
+    if version in bl.PROTOCOL_VERSIONS:
+        return _profiled(program, seed, data, size, T, max_steps, max_pairs, indexed,
+                         emit_last, version, False, PersistentImage())[0]
+    bodies, lens = encode_programs([program], version)
     out = np.empty(T, dtype=np.uint8)
     trace = np.empty(max_steps if buffer is None else size, dtype=np.uint8)
     img = PersistentImage(table_size(version))
@@ -1734,7 +1772,9 @@ def _pack_batch(bodies, lengths, setups, setup_lengths, present, arity, initial,
 
 
 def pack_batch(programs, seeds, **options):
-    """Compile and pack independent rows in parallel. Same API as bytelisp.pack_batch."""
+    """Use the parallel v5 packer or compiled turns with the v5.1 host protocol."""
+    if "spec" in options or options.get("version") in bl.PROTOCOL_VERSIONS:
+        return bl._episodes(_compiled_call, programs, seeds, **options)
     T, opt, seeds, setups, schedules = bl._prepare(programs, seeds, **options)
     bodies, lengths = encode_programs(programs, opt.version)
     setup_bodies, setup_lengths = encode_programs([p or "" for p in setups], opt.version)
@@ -1782,7 +1822,34 @@ def pack(bodies, lengths, arity, table, arena, seeds, cap, steps, row_steps, pai
                 opt, out, mask, ends, unused, unused, stats.T)
 
 
+def _compiled_call(program, seed, data, spec, before, private):
+    cells = np.asarray(before.cells, dtype=np.int64).reshape(-1, 2)
+    img = PersistentImage(256, before.slots, cells[:, 0].copy(), cells[:, 1].copy())
+    buf = np.frombuffer(b"" if data is None else bl._buffer(data), dtype=np.uint8).copy()
+    result, arena = _profiled(program, seed, buf, -1 if data is None else len(buf),
+                              spec.cap, spec.turn_step_budget, spec.pair_budget, spec.indexed,
+                              spec.emit_last, spec.version, private, img)
+    for slot in spec.scratch_slots:
+        arena[0][slot] = before.slots[slot]
+    compact, capped = compact_image_from_arena(*arena, max_image_pairs=spec.retained_state_budget)
+    if capped:
+        return result, None
+    return result, RAMSnapshot(tuple(compact.slots.tolist()),
+                               tuple(zip(compact.car.tolist(), compact.cdr.tolist())))
+
+
+def run_transition(program, seed=0, *, buffer=None, spec=EpisodeSpec(), snapshot=RAMSnapshot()):
+    """Compiled transition with a compact immutable snapshot at its boundary."""
+    return bl._transition(_compiled_call, program, seed, buffer, spec, snapshot)
+
+
+def interact_batch(environments, agents, seeds, **options):
+    """Route bounded observations and actions between compiled role invocations."""
+    return bl._interact(_compiled_call, environments, agents, seeds, **options)
+
+
 __all__ = [
+    "EpisodeSpec", "RAMSnapshot", "run_transition", "interact_batch",
     "HALT", "OUTPUT", "STEPS", "MEMORY", "STOP_NAMES", "SplitMix64", "splitmix64",
     "PersistentImage", "compact_image_from_python", "compact_image_from_arena",
     "make_arity_table", "program_body", "encode_programs",

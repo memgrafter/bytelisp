@@ -1,4 +1,7 @@
+import hashlib
+import json
 import random
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 ARITY_V1 = {
@@ -17,6 +20,10 @@ ARITY_V4_EXT = {
 }
 ARITY = {**ARITY_V1, **ARITY_V2_EXT, **ARITY_V3_EXT, **ARITY_V4_EXT}
 
+PROTOCOL_VERSIONS = ("v5.1",)
+BUFFER_VERSIONS = ("v5", *PROTOCOL_VERSIONS)
+WIDE_VERSIONS = ("v4.1", *BUFFER_VERSIONS)
+
 VERSIONS = {
     "v1": tuple(ARITY_V1),
     "v2": tuple(ARITY_V1) + tuple(ARITY_V2_EXT),
@@ -24,18 +31,19 @@ VERSIONS = {
     "v4": tuple(ARITY),
     "v4.1": tuple(ARITY),
     "v5": tuple(ARITY),
+    "v5.1": tuple(ARITY),
 }
 END = "F"
 NIL = None                      # false / empty; a pair is a 2-tuple; a byte is an int
 
 
 def table_size(version="v4"):
-    """Motif/symbol table width: 256 slots for v4.1 and v5, 16 for v4 and earlier."""
-    return 256 if version in ("v4.1", "v5") else 16
+    """Motif/symbol table width: 256 slots for v4.1 and later, 16 for v4 and earlier."""
+    return 256 if version in WIDE_VERSIONS else 16
 
 
 def version_spec(version="v4"):
-    """Return (body_alphabet, alphabet_with_F, arity_dict) for version 'v1', 'v2', 'v3', 'v4', 'v4.1', or 'v5'."""
+    """Return (body_alphabet, alphabet_with_F, arity_dict) for the requested version."""
     if version not in VERSIONS:
         raise ValueError(f"unknown version {version!r}: choose from {tuple(VERSIONS)}")
     syms = VERSIONS[version]
@@ -123,7 +131,7 @@ def _buffer(data):
 
 
 def _check_modes(version, buffer, indexed, emit_last):
-    if version != "v5" and (buffer is not None or indexed or emit_last):
+    if version not in BUFFER_VERSIONS and (buffer is not None or indexed or emit_last):
         raise ValueError("buffer, indexed and emit_last require v5")
 
 
@@ -151,6 +159,9 @@ class Machine:
             self.t = [NIL] * self._tsize    # 16-slot (v4) or 256-slot (v4.1) motif / rule table
         self.row = []
         self.pairs = 0
+        self.eval_calls = self.branches = self.coins = 0
+        self.read_slots, self.write_slots, self.positions = set(), set(), set()
+        self.inherited_reads = set()
 
     def tick(self):
         self.steps -= 1
@@ -192,6 +203,7 @@ class Machine:
             else:
                 stack.append((frame, depth))
                 if bang:
+                    self.eval_calls += 1
                     depth += 1
                     self.max_depth = max(self.max_depth, depth)
                 frame = self._expression(child, arg)
@@ -207,6 +219,7 @@ class Machine:
                 if self.buffer is None:
                     value = self.rng.randrange(256)
                 elif self.cursor < len(self.buffer):
+                    self.positions.add(self.cursor)
                     value = self.buffer[self.cursor]
                     self.cursor += 1
                 else:
@@ -224,9 +237,11 @@ class Machine:
         if c == "'":
             return self.arg(args, 0)
         if c == "?":
+            self.branches += 1
             test = yield self.arg(args, 0), a, False
             return (yield self.arg(args, 1 if test is not NIL else 2), a, False)
         if c == "C":
+            self.coins += 1
             return (yield self.arg(args, self.rng.randrange(256) & 1), a, False)
         if c == "U":
             cnt_v = yield self.arg(args, 0), a, False
@@ -250,7 +265,11 @@ class Machine:
             if c == "v": return (n - 1) % 256
             if c == "A": return p[0] if isinstance(p, tuple) else NIL
             if c == "D": return p[1] if isinstance(p, tuple) else NIL
-            if c == "R": return self.t[n & self._tmask]
+            if c == "R":
+                if (n & self._tmask) not in self.write_slots:
+                    self.inherited_reads.add(n & self._tmask)
+                self.read_slots.add(n & self._tmask)
+                return self.t[n & self._tmask]
             return self.h[n]
         q = yield self.arg(args, 1), a, False
         if c == ".": return self._alloc_pair(p, q)
@@ -258,13 +277,16 @@ class Machine:
         if c == "=":
             return 1 if not isinstance(p, tuple) and not isinstance(q, tuple) and p == q else NIL
         if c == "W":
-            self.t[(p & self._tmask) if isinstance(p, int) else 0] = q
+            slot = (p & self._tmask) if isinstance(p, int) else 0
+            self.write_slots.add(slot)
+            self.t[slot] = q
             return q
         if c == "B":
             if self.buffer is not None and p is NIL:
                 if q is NIL:
                     return len(self.buffer)
                 if isinstance(q, int) and q < len(self.buffer):
+                    self.positions.add(q)
                     return self.buffer[q]
                 return NIL
             L = len(self.row)
@@ -352,6 +374,13 @@ def _result(output, trace, used, depth, stop, pairs):
                 stop=int(stop), pairs=int(pairs))
 
 
+def _profile(m):
+    return dict(eval_calls=m.eval_calls,
+                branches=m.branches, coins=m.coins, positions=sorted(m.positions),
+                inherited_reads=sorted(m.inherited_reads),
+                read_slots=sorted(m.read_slots), write_slots=sorted(m.write_slots))
+
+
 def run_traced(program, seed=0, *, T=4095, max_steps=1 << 20, max_pairs=1 << 16,
                buffer=None, indexed=False, emit_last=False, version="v5"):
     """One execution with SplitMix64. Only successful comma reads enter trace."""
@@ -359,7 +388,10 @@ def run_traced(program, seed=0, *, T=4095, max_steps=1 << 20, max_pairs=1 << 16,
     m = Machine(limit=T, steps=max_steps, max_pairs=max_pairs, rng=SplitMix64(seed),
                 version=version, buffer=buffer, indexed=indexed, emit_last=emit_last, trace=True)
     m.run(program)
-    return _result(m.row, m.trace, m.used, m.max_depth, m.stop, m.pairs)
+    result = _result(m.row, m.trace, m.used, m.max_depth, m.stop, m.pairs)
+    if version in PROTOCOL_VERSIONS:
+        result.update(_profile(m))
+    return result
 
 
 def _check_limits(*limits):
@@ -460,7 +492,7 @@ def _prepare(programs, seeds, *, T=4095, cap=256, steps=1 << 16, row_steps=1 << 
         raise ValueError("turns, cap and steps must be positive")
     version_spec(version)
     _check_modes(version, buffers, indexed, emit_last)
-    if version != "v5" and (prelude is not None or turns != 1):
+    if version not in BUFFER_VERSIONS and (prelude is not None or turns != 1):
         raise ValueError("prelude and trajectories require v5")
     n = len(programs)
     if len(seeds) != n or (buffers is not None and len(buffers) != n):
@@ -486,6 +518,8 @@ def pack_batch(programs, seeds, **options):
     turns=K to reset RAM every K calls, and prelude for a private row initializer.
     Each row has out, mask, ends, n_inputs, attempts and stats. See PROPOSAL_V5.md.
     """
+    if "spec" in options or options.get("version") in PROTOCOL_VERSIONS:
+        return _episodes(_python_call, programs, seeds, **options)
     T, opt, seeds, setups, schedules = _prepare(programs, seeds, **options)
     rows = []
     for program, seed, setup, schedule in zip(programs, seeds, setups, schedules):
@@ -500,11 +534,365 @@ def pack_batch(programs, seeds, **options):
     return rows
 
 
+@dataclass(frozen=True)
+class EpisodeSpec:
+    """v5.1 execution contract. A schedule here is shared by rows, buffers= is per row."""
+    version: str = "v5.1"
+    input_source: str = "auto"
+    input_schedule: tuple | None = None
+    prelude: str | bytes | None = None
+    agent_prelude: str | bytes | None = None
+    turns: int = 1
+    indexed: bool = False
+    emit_last: bool = False
+    expose_inputs: bool = True
+    mask_inputs: bool = True
+    empty_event_policy: str = "skip"
+    transition_commit: str = "commit_partial"
+    row_step_budget: int = 1 << 20
+    turn_step_budget: int = 1 << 16
+    pair_budget: int = 1 << 16
+    retained_state_budget: int = 16384
+    scratch_slots: tuple = ()
+    T: int = 4095
+    cap: int = 256
+    message_limit: int = 255
+    observable_roles: tuple = ("environment", "agent")
+    supervised_roles: tuple = ("agent",)
+    body_origin: str = "unspecified"
+    prelude_origin: str = "supplied"
+    agent_origin: str = "unspecified"
+
+    def __post_init__(self):
+        if self.version not in PROTOCOL_VERSIONS:
+            raise ValueError("EpisodeSpec requires v5.1")
+        if self.input_source not in ("auto", "finite_buffer", "random"):
+            raise ValueError("unknown input source")
+        if self.transition_commit not in ("commit_partial", "commit_on_halt", "rollback_on_resource_limit"):
+            raise ValueError("unknown transition commit policy")
+        if self.empty_event_policy not in ("skip", "retain_public_input"):
+            raise ValueError("unknown empty event policy")
+        _check_limits(self.T, self.row_step_budget, self.pair_budget, self.retained_state_budget)
+        if min(self.turns, self.cap, self.turn_step_budget) <= 0 or not 1 <= self.message_limit <= 255:
+            raise ValueError("invalid turn or message bounds")
+        for key in ("scratch_slots", "observable_roles", "supervised_roles"):
+            object.__setattr__(self, key, tuple(getattr(self, key)))
+        if not set(self.scratch_slots) <= set(range(256)):
+            raise ValueError("scratch slots must be bytes")
+        if not set(self.supervised_roles) <= set(self.observable_roles) <= {"environment", "agent"}:
+            raise ValueError("supervised roles must be observable environment or agent roles")
+        if self.input_schedule is not None:
+            object.__setattr__(self, "input_schedule", tuple(map(_buffer, self.input_schedule)))
+
+
+@dataclass(frozen=True)
+class RAMSnapshot:
+    """Immutable hash-consed RAM. Slot/cell references use -1, bytes, or 256 + cell index."""
+    slots: tuple = (-1,) * 256
+    cells: tuple = ()
+
+    def __post_init__(self):
+        # Validate before these references can be passed to unchecked compiled code.
+        if type(self.slots) is not tuple or len(self.slots) != 256 or type(self.cells) is not tuple:
+            raise ValueError("invalid RAM snapshot")
+        for i, pair in enumerate(self.cells):
+            if type(pair) is not tuple or len(pair) != 2 or any(
+                    type(x) is not int or not -1 <= x < 256 + i for x in pair):
+                raise ValueError("expected topologically ordered pair references")
+        if any(type(x) is not int or not -1 <= x < 256 + len(self.cells) for x in self.slots):
+            raise ValueError("invalid RAM reference")
+
+    def table(self):
+        values = []
+        def decode(x):
+            return NIL if x < 0 else x if x < 256 else values[x - 256]
+        for left, right in self.cells:
+            values.append((decode(left), decode(right)))
+        return [decode(x) for x in self.slots]
+
+    @classmethod
+    def compact(cls, table, budget):
+        # Traverse only reachable nodes, memoizing both identity and structural sharing.
+        refs, unique = {}, {}
+        def ref(x):
+            return refs[id(x)] if isinstance(x, tuple) else -1 if x is NIL else x
+        for root in table:
+            stack = [(root, False)]
+            while stack:
+                node, visited = stack.pop()
+                if not isinstance(node, tuple) or id(node) in refs:
+                    continue
+                if not visited:
+                    stack.extend(((node, True), (node[1], False), (node[0], False)))
+                    continue
+                cell = ref(node[0]), ref(node[1])
+                if cell not in unique:
+                    if len(unique) >= budget:
+                        return None
+                    unique[cell] = 256 + len(unique)
+                refs[id(node)] = unique[cell]
+        return cls(tuple(map(ref, table)), tuple(unique))
+
+
+def _python_call(program, seed, data, spec, before, private):
+    initial = before.table()
+    m = Machine(limit=spec.cap, steps=spec.turn_step_budget, max_pairs=spec.pair_budget,
+                rng=SplitMix64(seed), version=spec.version, init_table=initial, buffer=data,
+                indexed=spec.indexed, emit_last=spec.emit_last, trace=True)
+    m.run(program, private=private)
+    result = _result(m.row, m.trace, m.used, m.max_depth, m.stop, m.pairs)
+    result.update(_profile(m))
+    for slot in spec.scratch_slots:
+        m.t[slot] = initial[slot]
+    return result, RAMSnapshot.compact(m.t, spec.retained_state_budget)
+
+
+def _transition(execute, program, seed, data, spec, before, private=False):
+    if len(before.cells) > spec.retained_state_budget:
+        raise ValueError("snapshot exceeds retained_state_budget")
+    result, candidate = execute(program, seed, data, spec, before, private)
+    commit = candidate is not None and (
+        result["stop"] == HALT or (not private and spec.transition_commit == "commit_partial"))
+    after = candidate if commit else before
+    result.update(committed=commit, state_capped=candidate is None, retained_pairs=len(after.cells))
+    if private:
+        result["trace"] = b""
+    return result, after
+
+
+def run_transition(program, seed=0, *, buffer=None, spec=EpisodeSpec(), snapshot=RAMSnapshot()):
+    """Fork a single turn from snapshot, returning (profiled execution, new snapshot)."""
+    return _transition(_python_call, program, seed, buffer, spec, snapshot)
+
+
+def _source(program):
+    if isinstance(program, str):
+        program = program.encode("latin-1")
+    return bytes(program).split(b"F", 1)[0]
+
+
+def _digest(*values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":"),
+                                      default=lambda x: x.hex()).encode()).hexdigest()
+
+
+def _options(spec=None, **kwargs):
+    aliases = {"row_steps": "row_step_budget", "steps": "turn_step_budget",
+               "pairs": "pair_budget", "expose": "expose_inputs"}
+    return replace(spec or EpisodeSpec(), **{aliases.get(k, k): v for k, v in kwargs.items()})
+
+
+class _Row:
+    """Shared host routing. A VM invocation receives only one role's image and message."""
+    def __init__(self, execute, seed, spec, sources, schedule):
+        self.execute, self.spec = execute, spec
+        self.sources = {role: dict(length=len(_source(p)), origin=origin, sha256=hashlib.sha256(
+            _source(p)).hexdigest()) for role, (p, origin) in sources.items() if p is not None}
+        self.seed = int(seed) & ((1 << 64) - 1)
+        self.streams = {"body": self.seed, "environment": self.seed,
+                        "agent": self.seed ^ 0xD1B54A32D192ED03}
+        self.contract = _digest("ByteLisp/events/1", vars(spec), self.seed, self.sources, schedule)
+        self.work = []
+        self.initialized = {role: set() for role in self.streams}
+        self.updated = {role: set() for role in self.streams}
+        self.out, self.mask, self.roles, self.ids = bytearray(), bytearray(), bytearray(), []
+        self.ends, self.attempts, self.inputs = [], [], []
+        self.pending = []
+        self.remaining = spec.row_step_budget
+
+    def call(self, role, program, data, before, attempt, private=False, message=False):
+        if not self.remaining:
+            return None, before
+        self.streams[role], seed = splitmix64(self.streams[role])
+        s = self.spec
+        s = replace(s, turn_step_budget=min(s.turn_step_budget, self.remaining),
+                    cap=min(s.cap, s.message_limit) if message else s.cap)
+        r, after = _transition(self.execute, program, seed, data, s, before, private)
+        self.remaining -= r["steps"]
+        entry = {k: v for k, v in r.items() if k not in ("out", "trace")}
+        entry.update(role=role, attempt=attempt, private=private, emitted=len(r["out"]),
+                     module=role + "_prelude" if private else role)
+        inherited = set(r["inherited_reads"])
+        previous = self.updated[role]
+        entry["cross_turn_reads"] = sorted(inherited & previous)
+        entry["prelude_reads"] = sorted((inherited - previous) & self.initialized[role])
+        entry["input_size"] = len(data) if data is not None else None
+        if r["committed"]:
+            destinations = self.initialized[role] if private else previous
+            destinations.update(set(r["write_slots"]) - set(s.scratch_slots))
+        self.work.append(entry)
+        return r, after
+
+    def initialize(self, role, program):
+        base = RAMSnapshot()
+        if program is None:
+            return base
+        r, after = self.call(role, program, None, base, -1, private=True)
+        return after if r and r["committed"] else None
+
+    def flush(self, events, truncate):
+        # An event is (attempt, public prefix, target, prefix role, target role).
+        group = self.pending + events
+        required = sum(len(x) + len(y) for _, x, y, _, _ in group)
+        available = self.spec.T - len(self.out)
+        if required > available and (not truncate or required - len(group[-1][2]) >= available):
+            return False
+        for i, x, y, rx, ry in group:
+            y = y[:self.spec.T - len(self.out) - len(x)]
+            self.out.extend(x + y)
+            self.mask.extend(bytes([int(rx == 0 and not self.spec.mask_inputs)]) * len(x)
+                             + bytes([1]) * len(y))
+            self.roles.extend(bytes([rx]) * len(x) + bytes([ry]) * len(y))
+            self.ids.extend([len(self.ends)] * (len(x) + len(y)))
+            self.ends.append(len(self.out))
+            self.attempts.append(i)
+            self.inputs.append(len(x))
+        self.pending.clear()
+        return True
+
+    def finish(self):
+        count = len(self.ends)
+        visible = set(self.attempts)
+        kept = [e for e in self.work if e["attempt"] in visible and
+                (e["role"] == "body" or (e["role"] in self.spec.observable_roles and e["emitted"]))]
+        stats = dict(length=len(self.out), steps=self.spec.row_step_budget - self.remaining,
+                     max_depth=max((e["max_depth"] for e in self.work), default=0),
+                     stop=self.work[-1]["stop"] if self.work else HALT,
+                     pairs=sum(e["pairs"] for e in self.work), episodes=count,
+                     inputs=sum(self.inputs), outputs=len(self.out) - sum(self.inputs),
+                     halted=sum(e["stop"] == HALT for e in kept),
+                     step_capped=sum(e["stop"] == STEPS for e in kept))
+        turns = [e for e in self.work if not e["private"]]
+        supplied = sum(e["input_size"] or 0 for e in turns)
+        committed = [e for e in turns if e["committed"]]
+        telemetry = dict(sources=self.sources, executions=self.work,
+                         input_coverage=sum(len(e["positions"]) for e in turns) / supplied if supplied else None,
+                         cross_turn_reads=sum(len(e["cross_turn_reads"]) for e in turns),
+                         prelude_reads=sum(len(e["prelude_reads"]) for e in turns),
+                         complete_transition=sum(e["stop"] == HALT for e in committed) / len(committed)
+                         if committed else None,
+                         peak_retained_pairs=max((e["retained_pairs"] for e in self.work), default=0),
+                         state_caps=sum(e["state_capped"] for e in self.work),
+                         supervised_bytes=sum(self.mask), transition_commit=self.spec.transition_commit,
+                         empty_event_policy=self.spec.empty_event_policy)
+        row = dict(out=bytes(self.out), mask=bytes(self.mask), ends=self.ends,
+                   n_inputs=self.inputs, attempts=self.attempts, role_ids=bytes(self.roles),
+                   event_ids=self.ids, stats=stats, telemetry=telemetry)
+        row["replay_digest"] = _digest(self.contract, row)
+        return row
+
+
+def _expand(value, n):
+    if value is None or isinstance(value, (bytes, str)):
+        return [value] * n
+    if len(value) != n:
+        raise ValueError("one prelude per row")
+    return value
+
+
+def _episodes(execute, programs, seeds, *, buffers=None, spec=None, **options):
+    s = _options(spec, **options)
+    n = len(programs)
+    if len(seeds) != n or (buffers is not None and len(buffers) != n):
+        raise ValueError("one seed and schedule per row")
+    if buffers is not None and s.input_schedule is not None:
+        raise ValueError("choose either buffers or input_schedule")
+    finite = buffers is not None or s.input_schedule is not None
+    if s.input_source != "auto" and finite != (s.input_source == "finite_buffer"):
+        raise ValueError("input source and schedule disagree")
+    rows = []
+    for j, (program, seed, setup) in enumerate(zip(programs, seeds, _expand(s.prelude, n))):
+        data = s.input_schedule if buffers is None else tuple(map(_buffer, buffers[j]))
+        local = replace(s, prelude=setup, input_schedule=None)
+        row = _Row(execute, seed, local, {"body": (program, s.body_origin),
+                   "body_prelude": (setup, s.prelude_origin)}, data)
+        base = row.initialize("body", setup) if s.T else None
+        i = empty = pending_bytes = 0
+        while base is not None and row.remaining and len(row.out) < s.T and (data is None or i < len(data)):
+            if i % s.turns == 0:
+                table = base
+                row.updated["body"].clear()
+            buf = None if data is None else data[i]
+            r, table = row.call("body", program, buf, table, i)
+            x = (r["trace"] if buf is None else buf) if s.expose_inputs else b""
+            event = (i, x, r["out"], 0, 1)
+            i += 1
+            if not r["out"]:
+                empty += 1
+                if s.empty_event_policy == "retain_public_input" and x:
+                    pending_bytes += len(x)
+                    if pending_bytes >= s.T - len(row.out):
+                        break
+                    row.pending.append(event)
+                if data is None and (empty >= 4*s.turns or
+                                     (s.turns == 1 and not r["trace"] and not r["coins"])):
+                    break
+                continue
+            empty = pending_bytes = 0
+            if not row.flush([event], truncate=True):
+                break
+        rows.append(row.finish())
+    return rows
+
+
+def _interact(execute, environments, agents, seeds, *, spec=None, initial_inputs=None, **options):
+    s = _options(spec, **options)
+    n = len(seeds)
+    if initial_inputs is None:
+        initial_inputs = [b""] * n
+    if len(environments) != n or len(agents) != n or len(initial_inputs) != n:
+        raise ValueError("one environment, agent and starting message per row")
+    if s.input_source == "random" or s.input_schedule is not None:
+        raise ValueError("interaction inputs come from initial_inputs and previous messages")
+    rows = []
+    for world, policy, seed, first, wp, ap in zip(environments, agents, seeds, initial_inputs,
+                                                _expand(s.prelude, n), _expand(s.agent_prelude, n)):
+        first = _buffer(first)
+        if len(first) > s.message_limit:
+            raise ValueError("initial input exceeds message_limit")
+        sources = {"environment": (world, s.body_origin), "agent": (policy, s.agent_origin),
+                   "environment_prelude": (wp, s.prelude_origin), "agent_prelude": (ap, s.prelude_origin)}
+        row = _Row(execute, seed, replace(s, prelude=wp, agent_prelude=ap), sources, first)
+        env = row.initialize("environment", wp) if s.T else None
+        agent = row.initialize("agent", ap) if env is not None else None
+        action = first
+        pending_bytes = 0
+        for i in range(s.turns):
+            if env is None or agent is None or not row.remaining or len(row.out) == s.T:
+                break
+            obs, env = row.call("environment", world, action, env, i, message=True)
+            answer, agent = row.call("agent", policy, obs["out"], agent, i, message=True)
+            if answer is None:
+                break
+            action = answer["out"]
+            events = []
+            for role, code, value in (("environment", 2, obs["out"]), ("agent", 3, action)):
+                if value and role in s.observable_roles:
+                    supervised = role in s.supervised_roles
+                    events.append((i, b"" if supervised else value, value if supervised else b"", code, code))
+            if any(e[2] for e in events):
+                pending_bytes = 0
+                if not row.flush(events, truncate=False):
+                    break
+            elif s.empty_event_policy == "retain_public_input":
+                row.pending.extend(events)
+                pending_bytes += sum(len(e[1]) for e in events)
+                if pending_bytes >= s.T - len(row.out):
+                    break
+        rows.append(row.finish())
+    return rows
+
+
+def interact_batch(environments, agents, seeds, **options):
+    """One closed-loop trajectory per row. Only messages cross role boundaries."""
+    return _interact(_python_call, environments, agents, seeds, **options)
+
+
 if __name__ == "__main__":
     import sys
     sys.setrecursionlimit(100000)
     version = "v4"
     args = sys.argv[1:]
-    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3", "--v4", "--v4.1", "--v5"):
+    if len(args) >= 2 and args[0] in ("--v1", "--v2", "--v3", "--v4", "--v4.1", "--v5", "--v5.1"):
         version, args = args[0][2:], args[1:]
     print(Machine(seed=1, limit=16, version=version).run(args[0]))
