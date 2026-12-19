@@ -7,8 +7,20 @@ bytelisp is a prefix-notation, bracket-free, name-free Lisp over bytes. Programs
 - **v2** (25 symbols + `F`): v1 + 6 primitives (`<`, `*`, `U`, `H`, `N`, `@`) matching the capabilities of Brainf\*ck + 10 macros† (ordering, scaling, variable-length block buffers, deep indexed history, value repetition, and private non-emitted state).
 - **v3** (28 symbols + `F`): v2 + 3 bitwise and modular primitives (`X`, `%`, `>`) beyond Brainf\*ck + 10 macros†.
 - **v4** (32 symbols + `F`): v3 + 4 motif-table, grammar, and history slice-copy primitives (`W`, `R`, `C`, `B`) for compact dictionaries, recursive PCFG/L-system expansion, and LZ77-style back-references.
+- **v4.1** (32 symbols + `F`) expands RAM to 256 slots and supports persistent REPL rounds.
+- **v5** (32 symbols + `F`) preserves v4.1 by default. See [the v5 specification](PROPOSAL_V5.md) for traced execution, finite input, indexed unfold, private setup, trajectories and row latents.
 
 Every v1 program is a valid v2 program, every v2 program is a valid v3 program, and every v3 program is a valid v4 program, with identical semantics.
+
+Both `bytelisp` and `bytelisp_numba` expose the same v5 calls. Run `python examples/frontier_v5_mutations.py` for executable examples and mutation paths.
+
+```python
+from bytelisp import run_traced, pack_batch
+
+assert run_traced("B__UxB_-vx$", buffer=b"abc", indexed=True, emit_last=True)["out"] == b"cba"
+row, = pack_batch(["X,R0"], [0], prelude="W0C0^0", buffers=[[b"A", b"B"]])
+assert row["out"] == b"A@BC"
+```
 
 ### Symbols
 
@@ -100,7 +112,7 @@ Three limits end an execution; none is an error: an output limit (bytes emitted)
 | `U*^^0^^^^0,:CB,^^^^0,` | v4 | 68 32 130 60 ... 68 32 130 60 ... | LZ77 local phrase cache: 50% copy 4B slice from output history, 50% fresh byte |
 
 ### Reference interpreter (Python)
-The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports `version="v1"`, `"v2"`, `"v3"`, and `"v4"` (default `"v4"`), using Python's `random.Random(seed)` by default.
+The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports v1 through v5 (default `"v4"`), using Python's `random.Random(seed)` by default.
 
 From the command line:
 ```bash
@@ -111,7 +123,7 @@ python bytelisp.py --v4 'U*^^0^^^^0,:CB,^^^^0,'
 ```
 
 ### Fast batch interpreter (Numba)
-`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting `version="v1"`, `"v2"`, `"v3"`, and `"v4"`. It draws random bytes for `,` and `C` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
+`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting v1 through v5. It draws random bytes for `,` and `C` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
 
 ```python
 from bytelisp_numba import run_batch
@@ -305,7 +317,7 @@ Notes:
 - `seed` fixes the random input, `limit` is the output limit in bytes, `steps` the step budget, `max_pairs` an optional pair-allocation limit. An execution that reaches a limit returns what it has emitted.
 - The results above are for Python's `random.Random(seed)`; another source of random bytes gives other inputs and the same relations between them.
 - Keep `steps` finite in a session that cannot be interrupted. Because emitting costs steps, every call ends.
-- Programs run through `under(...)` recurse deeply in Python; for long ones raise the recursion limit and run in a thread with a large stack (`threading.stack_size`).
+- The reference evaluator uses an explicit stack for deeply nested programs, including `under(...)`.
 - From the command line: `python bytelisp.py ',,+xy'` prints the row for seed 1 with an output limit of 16 (`--v1`, `--v2`, `--v3` select the version).
 
 ## LLM Coding Agent Disclosure
