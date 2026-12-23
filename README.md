@@ -11,18 +11,21 @@ bytelisp is a prefix-notation, bracket-free, name-free Lisp over bytes. Programs
 - **v5** (32 symbols + `F`) preserves v4.1 by default. See [the v5 specification](PROPOSAL_V5.md) for traced execution, finite input, indexed unfold, private setup, trajectories and row latents.
 - **v5.1** (32 symbols + `F`) adds bounded snapshots, explicit commit and silent-event policies, and isolated environment/agent message routing.
 - **v6 experimental** (33 symbols + `F`) adds `J count initial body`. Each iteration binds `$` to (index, accumulator). See [the v5.1/v6 specification and measurements](PROPOSAL_V6.md) and [frontier examples](examples/frontier_v6_mutations.py).
+- **v6.1 experimental** (33 symbols + `F`) keeps v6 syntax. The [writable-memory protocol](PROPOSAL_V61.md) isolates private setup, packs accessed input bytes and tracks the writer of each RAM slot. [Executable examples](examples/frontier_v61_mutations.py) test retrieval by changing earlier inputs, suppressing writes and resetting RAM. See the [writable-memory examples and checks](#writable-memory-examples-and-behavioral-checks).
 
 Every v1 program is a valid v2 program, every v2 program is a valid v3 program, and every v3 program is a valid v4 program, with identical semantics.
 
 Both `bytelisp` and `bytelisp_numba` expose the same v5 calls. Run `python examples/frontier_v5_mutations.py` for executable examples and mutation paths.
 
 ```python
-from bytelisp import run_traced, pack_batch
+from bytelisp import run_traced, pack_batch, diagnose_memory
 
 assert run_traced("B__UxB_-vx$", buffer=b"abc", indexed=True, emit_last=True)["out"] == b"cba"
 row, = pack_batch(["X,R0"], [0], prelude="W0C0^0", buffers=[[b"A", b"B"]])
 assert row["out"] == b"A@BC"
 assert run_traced("JB__0+D$,", version="v6", buffer=[3, 1, 4])["out"] == bytes([8])
+probe = diagnose_memory("?=,0AW,,R,", [[0, 4, 37], [0, 9, 82], [1, 4]])
+assert probe["useful_writable_memory"]
 ```
 
 ### Symbols
@@ -115,7 +118,7 @@ Three limits end an execution; none is an error: an output limit (bytes emitted)
 | `U*^^0^^^^0,:CB,^^^^0,` | v4 | 68 32 130 60 ... 68 32 130 60 ... | LZ77 local phrase cache: 50% copy 4B slice from output history, 50% fresh byte |
 
 ### Reference interpreter (Python)
-The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports v1 through v6 (default `"v4"`), using Python's `random.Random(seed)` by default.
+The standalone reference interpreter lives in `bytelisp.py` (standard library only). It supports v1 through v6.1 (default `"v4"`), using Python's `random.Random(seed)` by default.
 
 From the command line:
 ```bash
@@ -126,12 +129,210 @@ python bytelisp.py --v4 'U*^^0^^^^0,:CB,^^^^0,'
 ```
 
 ### Fast batch interpreter (Numba)
-`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting v1 through v6. It draws random bytes for `,` and `C` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
+`bytelisp_numba.py` provides a compiled explicit-stack parallel batch executor (`run_batch`, requires `numpy` and `numba`) supporting v1 through v6.1. It draws random bytes for `,` and `C` from `SplitMix64` and matches `Machine(..., rng=SplitMix64(seed), version=version)` 1:1:
 
 ```python
 from bytelisp_numba import run_batch
 
 res = run_batch([",,+xy", "@0?<$^^^^0.^$W$U^^^0,_:R%,^^^^0", "U*^^0^^^^0,:CB,^^^^0,"], seeds=[1, 1, 1], T=16, version="v4")
+```
+
+### Writable-Memory Examples and Behavioral Checks
+
+ByteLisp v6.1 keeps the v6 alphabet. These examples show which short programs express each writable-memory behavior and how to test for it. A witness establishes reachability for its supplied schedule; it gives no bound on the shortest possible program or how often a generator finds it.
+
+| Case | Behavior | ByteLisp source | Observable check |
+|---|---|---|---|
+| Control | Private latent (preload only) | `W0,` setup, `R0` body | Preload reads alone fail the causal test |
+| 1 | Persistent register | `?=,0AW0,R0` | Silent store, later retrieval |
+| 2 | Sparse-target normalization | `?=,0AW0,R0` | Skip untouched bytes and budget reward separately |
+| 3 | Addressable key-value lookup | `?=,0AW,,R,` | Only the selected value matters |
+| 4 | Write/write/query | `?=,0AW,,+R0R^0` | Both earlier writes matter |
+| 5 | Transactional state | `?=,0AW0,?=,0.W0,0R0` | A capped overwrite either rolls back or carries |
+| 6 | Indirect lookup | `?=,0AW,,RR,` | Follow a pointer to its value |
+| 7 | Stateful v6 fold | `?=,0AW0JvB__R0+D$,R0` | The next fold starts from the previous total |
+| 8 | Discovery by mutation and composition | `R0`, `?=,0A+0,R0` and descendants | Locate the edits that establish retrieval |
+
+Run each block independently from the repository root. Each list in a schedule is one turn's finite input. The same body runs every turn. In the tagged examples, `?=,0` consumes the command byte and branches on zero. `AW` takes the first part of the byte returned by a write, yielding NIL and keeping the turn silent.
+
+`diagnose_memory` replays the original and perturbed inputs with identical seeds and private setup. It repeats the pair with program stores suppressed, then with RAM reset between turns. A positive requires the later output to change only in the baseline pair. A missing or capped target is inconclusive. Turn indices start at zero. The default perturbation flips the last byte's low bit. See the [protocol specification](PROPOSAL_V61.md) for the complete contract.
+
+#### Control · a private byte can explain a read
+
+`W0,` draws a private byte once. Preload mode makes it readable. Isolated mode keeps it out of program RAM. Neither body writes anything.
+
+```python
+from bytelisp import EpisodeSpec, diagnose_memory, pack_batch
+
+for mode in ("preload", "isolated"):
+    s = EpisodeSpec(version="v6.1", prelude="W0,", prelude_mode=mode,
+                    input_schedule=([0, 37], [1]))
+    row, = pack_batch(["R0"], [0], spec=s)
+    t = row["telemetry"]
+    assert t["prelude_reads"] == (2 if mode == "preload" else 0)
+    assert t["program_reads"] == t["distinct_program_written_slots"] == 0
+    if mode == "preload":
+        assert len(row["out"]) == 2 and row["out"][0] == row["out"][1]
+    else:
+        assert row["out"] == b""
+    d = diagnose_memory("R0", spec=s)
+    assert d["conclusive"] and d["useful_writable_memory"] is False
+```
+
+#### 1 · single-slot write and read
+
+Turn 1 stores 37 without emitting. Turn 2 retrieves it. Changing 37 to 38 leaves the query untouched.
+
+```python
+from bytelisp import diagnose_memory
+
+d = diagnose_memory("?=,0AW0,R0", [[0, 37], [1]], replacement=[0, 38])
+a, b = d["trials"]["baseline"]
+assert a["outputs"] == (b"", bytes([37]))
+assert b["outputs"] == (b"", bytes([38]))
+assert a["executions"][1]["cross_turn_reads"] == [0]
+assert d["public_input_sensitive"] and d["w_suppression_eliminates_effect"]
+assert d["reset_eliminates_effect"] and d["useful_writable_memory"]
+```
+
+#### 2 · sparse answers and a matched target budget
+
+Two trajectories each supply a silent write and a query. The program never reads 99 or 88. Accessed mode removes those bytes from the public context. Both answers remain learner targets. The one-target reward view selects only the first answer. A reward consumer must use `reward_mask` and the configured budget as its divisor.
+
+```python
+from bytelisp import pack_batch
+
+def packed(exposure):
+    row, = pack_batch(["?=,0AW0,R0"], [0], version="v6.1", turns=2,
+                      input_schedule=([0, 37, 99], [1, 88], [0, 52, 99], [1, 88]),
+                      input_exposure=exposure, target_budget=1)
+    assert row["telemetry"]["supervised_bytes"] == 2
+    assert row["telemetry"]["reward_targets"] == 1
+    return tuple(list(row[k]) for k in ("out", "mask", "reward_mask"))
+
+assert packed("accessed") == (
+    [0, 37, 1, 37, 0, 52, 1, 52],
+    [0,  0, 0,  1, 0,  0, 0,  1],
+    [0,  0, 0,  1, 0,  0, 0,  0],
+)
+assert packed("full") == (
+    [0, 37, 99, 1, 88, 37, 0, 52, 99, 1, 88, 52],
+    [0,  0,  0, 0,  0,  1, 0,  0,  0, 0,  0,  1],
+    [0,  0,  0, 0,  0,  1, 0,  0,  0, 0,  0,  0],
+)
+```
+
+#### 3 · two keys and selective retrieval
+
+`W,,` consumes an address and value. `R,` takes the query address. This tests direct addressing across multiple keys. Hashing and collision handling remain open.
+
+```python
+from bytelisp import EpisodeSpec, diagnose_memory, pack_batch
+
+p = "?=,0AW,,R,"
+s = EpisodeSpec(version="v6.1", turns=4,
+                input_schedule=([0, 4, 37], [0, 9, 82], [1, 4], [1, 9]))
+row, = pack_batch([p], [0], spec=s)
+assert row["snapshots"]["body"].program_slots == (4, 9)
+assert row["telemetry"]["distinct_program_written_slots"] == 2
+for target, selected, answer in ((2, 0, 37), (3, 1, 82)):
+    for write in (0, 1):
+        d = diagnose_memory(p, spec=s, change_turn=write, target_turn=target)
+        assert d["trials"]["baseline"][0]["outputs"][-1] == bytes([answer])
+        assert d["conclusive"] and d["useful_writable_memory"] == (write == selected)
+# Move the queried or unqueried key to a fresh address, keeping its value fixed.
+for write, value in ((0, 37), (1, 82)):
+    d = diagnose_memory(p, spec=s, target_turn=2, change_turn=write, replacement=[0, 7, value])
+    assert d["conclusive"] and d["useful_writable_memory"] == (write == 0)
+```
+
+#### 4 · both writes must survive until the third turn
+
+The query `+R0R^0` adds slots 0 and 1. Reading just the most recent write cannot produce both counterfactual answers.
+
+```python
+from bytelisp import EpisodeSpec, diagnose_memory
+
+s = EpisodeSpec(version="v6.1", turns=3, input_schedule=([0, 0, 17], [0, 1, 25], [1]))
+for turn, edit, expected in ((0, [0, 0, 18], 43), (1, [0, 1, 27], 44)):
+    d = diagnose_memory("?=,0AW,,+R0R^0", spec=s, change_turn=turn, replacement=edit)
+    a, b = d["trials"]["baseline"]
+    assert a["outputs"] == (b"", b"", bytes([42]))
+    assert a["executions"][-1]["cross_turn_reads"] == [0, 1]
+    assert b["outputs"][-1] == bytes([expected]) and d["useful_writable_memory"]
+```
+
+#### 5 · conditional overwrite and transaction policy
+
+Turn 1 stores 21. On command `[1, 0, 73]`, `.W0,0` stores 73 and emits the pair `[73, 0]`, reaching the output cap. Turn 3 queries the surviving value. The same emitted pair can accompany different committed state.
+
+```python
+from bytelisp import EpisodeSpec, OUTPUT, diagnose_memory
+
+p = "?=,0AW0,?=,0.W0,0R0"
+for policy, surviving_turn, answer in (("commit_on_halt", 0, 21), ("commit_partial", 1, 73)):
+    s = EpisodeSpec(version="v6.1", turns=3, cap=2, transition_commit=policy,
+                    input_schedule=([0, 21], [1, 0, 73], [1, 1]))
+    for turn in (0, 1):
+        d = diagnose_memory(p, spec=s, change_turn=turn)
+        run = d["trials"]["baseline"][0]
+        assert run["outputs"] == (b"", bytes([73, 0]), bytes([answer]))
+        overwrite = run["executions"][1]
+        assert overwrite["stop"] == OUTPUT
+        assert overwrite["committed"] == (policy == "commit_partial")
+        assert d["conclusive"] and d["useful_writable_memory"] == (turn == surviving_turn)
+```
+
+#### 6 · two-hop RAM lookup
+
+The first write puts address 9 in slot 4. The second puts 82 in slot 9. `RR,` follows both links. Redirecting the pointer to empty slot 8 makes the query silent.
+
+```python
+from bytelisp import diagnose_memory
+
+for turn, edit, expected in ((0, [0, 4, 8], b""), (1, [0, 9, 83], bytes([83]))):
+    d = diagnose_memory("?=,0AW,,RR,", [[0, 4, 9], [0, 9, 82], [1, 4]],
+                        change_turn=turn, replacement=edit)
+    a, b = d["trials"]["baseline"]
+    assert a["executions"][-1]["cross_turn_reads"] == [4, 9]
+    assert a["outputs"][-1] == bytes([82])
+    assert b["outputs"][-1] == expected and d["useful_writable_memory"]
+```
+
+#### 7 · carry a fold across turns
+
+`JvB__R0+D$,` folds the bytes after the command. `vB__` excludes the tag from the count, `R0` supplies the starting total and `D$` is the previous accumulator. `W0` saves the result for the next call. The two updates store 4 and then 14.
+
+```python
+from bytelisp import diagnose_memory
+
+data = [[0, 3, 1], [0, 4, 1, 5], [1]]
+for turn in (0, 1):
+    d = diagnose_memory("?=,0AW0JvB__R0+D$,R0", data, change_turn=turn)
+    run = d["trials"]["baseline"][0]
+    assert run["outputs"] == (b"", b"", bytes([14]))
+    assert [e["fold_iterations"] for e in run["executions"]] == [2, 3, 0]
+    assert run["executions"][1]["cross_turn_reads"] == [0]
+    assert d["useful_writable_memory"]
+assert not diagnose_memory("JB__0+D$,", data)["useful_writable_memory"]
+```
+
+#### 8 · mutation and composition paths
+
+The [executable traversal](examples/frontier_v61_mutations.py) checks both interpreters. With a real preload and inputs `[1, 37]` then `[]`, only the last prefix insertion makes the first input matter. In a separate tagged schedule, substituting `W` for `+` is the only causal hit among 320 single substitutions of `?=,0A+0,R0`. Editing the read address and then the write address reaches the two-key store. Grafting a fold into the value operand reaches the stateful accumulator.
+
+```python
+from examples.frontier_v61_mutations import insertion_path, traversals
+
+chain = insertion_path()
+assert [p for p, hit in chain] == [
+    "R0", ",R0", "0,R0", "W0,R0", "AW0,R0", ",AW0,R0", "?,AW0,R0",
+]
+assert [p for p, hit in chain if hit] == ["?,AW0,R0"]
+draws, hits, path, graft = traversals()
+assert draws == 320 and hits == ["?=,0A+0,R0".replace("+", "W")]
+assert path == ("?=,0AW0,R0", "?=,0AW0,R,", "?=,0AW,,R,")
+assert graft == "?=,0AW0JvB__R0+D$,R0"
 ```
 
 ### The language written in itself (v1)
